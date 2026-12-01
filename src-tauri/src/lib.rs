@@ -25,10 +25,38 @@ mod welcome;
 
 use browser::Browser;
 
+/// Whether webview `label` is part of Ternt's own UI (the list in
+/// `capabilities/default.json`), not a view showing a web page (`tab-*`,
+/// `popup-*`, `little-*-page`).
+fn is_ui_webview(label: &str) -> bool {
+    matches!(label, "ui" | "peek" | "palette" | "term" | "settings")
+        || (label.starts_with(little::PREFIX) && label.ends_with("-bar"))
+}
+
+/// Ternt's commands, for its own UI only. Capabilities gate plugins'
+/// commands by webview but not an app's own, and what keeps a web page from
+/// calling these (`new_terminal` runs a command in a shell) was only that
+/// Tauri's bridge script is taken out of page views after they're made
+/// (`native::prepare_page`). A page that got hold of the bridge anyway is
+/// refused here.
+fn commands(
+    handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        if is_ui_webview(invoke.message.webview_ref().label()) {
+            return handler(invoke);
+        }
+        invoke.resolver.reject("web pages can't call Ternt");
+        true
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(all(debug_assertions, target_os = "macos"))]
     debug::load_env_from_args();
+    #[cfg(target_os = "macos")]
+    native::prefer_key_repeat();
     let builder = tauri::Builder::default();
     // Test runs launch the app over and over; don't pull it in front of
     // whatever the user is working in each time.
@@ -82,6 +110,9 @@ pub fn run() {
                     eprintln!("failed to restore session: {err}");
                 }
                 browser::mark_restored();
+                // Profiles deleted while something still had them open.
+                let sweep = handle.clone();
+                std::thread::spawn(move || browser::finish_removing_profiles(&sweep));
                 // Welcome first, so a URL given on the command line ends up active.
                 if first_launch && let Err(err) = welcome::open(&handle) {
                     eprintln!("failed to open the welcome page: {err}");
@@ -95,7 +126,7 @@ pub fn run() {
             Ok(())
         })
         .on_menu_event(menu::handle)
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(commands(tauri::generate_handler![
             browser::get_state,
             browser::new_tab,
             browser::new_terminal,
@@ -223,7 +254,7 @@ pub fn run() {
             debug::debug_ctrl_key,
             #[cfg(all(debug_assertions, target_os = "macos"))]
             debug::debug_open_external,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
@@ -249,4 +280,19 @@ pub fn run() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_ui_webview;
+
+    #[test]
+    fn only_ternts_own_views_call_commands() {
+        for ui in ["ui", "peek", "palette", "term", "settings", "little-3-bar"] {
+            assert!(is_ui_webview(ui), "{ui}");
+        }
+        for page in ["tab-1", "popup-2", "little-3-page", "little-3", "main", ""] {
+            assert!(!is_ui_webview(page), "{page}");
+        }
+    }
 }

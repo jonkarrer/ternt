@@ -9,10 +9,10 @@ export function parseInput(raw: string): ParsedInput | null {
   const input = raw.trim();
   if (!input) return null;
   if (/^(https?|file|about|data):/i.test(input)) return { kind: "url", url: input };
-  if (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/\S*)?$/i.test(input)) {
+  if (/^(localhost|\d{1,3}(\.\d{1,3}){3})(:\d+)?([/?#]\S*)?$/i.test(input)) {
     return { kind: "url", url: `http://${input}` };
   }
-  if (/^[^\s/]+\.[a-z]{2,}(:\d+)?(\/\S*)?$/i.test(input)) {
+  if (/^[^\s/?#]+\.[a-z]{2,}(:\d+)?([/?#]\S*)?$/i.test(input)) {
     return { kind: "url", url: `https://${input}` };
   }
   return { kind: "search", url: SEARCH_URL + encodeURIComponent(input) };

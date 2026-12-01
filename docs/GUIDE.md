@@ -124,7 +124,9 @@ the sidebar shows each one's progress (Cancel stops it); click a finished file t
 magnifier to show it in Finder. The button at the bottom left shows or hides the box, with a ring
 of progress while something downloads. A link opened in a new tab that turns out to be a file
 leaves no empty tab behind. Links for other apps
-(`mailto:`, `tel:`, Zoom, Slack…) open in those apps.
+(`mailto:`, `tel:`, Zoom, Slack…) open in those apps once you allow it: the page asks in a sheet,
+with a box to always allow that site that kind of link (*Settings → General* lists those, to
+remove). A background tab can't ask.
 
 Links and buttons that open a new window open a tab, which the page keeps as its window (it can
 point it somewhere after opening it, or post a form into it); sign-in popups that ask for a size
@@ -132,8 +134,12 @@ get a window of their own. ⌘-click (or middle-click) opens a link in a tab beh
 on, ⇧⌘-click shows it.
 
 Video calls (Meet, Zoom in the browser, Cal Video…) work: the first time a site wants your camera
-or microphone it asks, and remembers if you allow it (*Settings → General* lists those sites, to
-remove). Sharing your screen asks through macOS's picker.
+or microphone it asks, for each separately, and remembers if you allow it (*Settings → General*
+lists those sites and what each may use, to remove). Sharing your screen asks through macOS's
+picker.
+
+A page's dialogs (`alert`, `confirm`, `prompt`) show as sheets. A background tab's wait until you
+open the tab, and from a page's second dialog the sheet has a box to stop that page showing more.
 
 ## Little Ternt
 
@@ -145,7 +151,7 @@ space you're in. Read it and close it (⌘W), or click *Open in Ternt* to move t
 ## Settings
 
 *Ternt → Settings…* (⌘,) opens a window with pages along the top: **Account** (your
-name and email, kept on this Mac, and a summary of your profiles), **General** (version, updates, sites allowed the camera and microphone),
+name and email, kept on this Mac, and a summary of your profiles), **General** (version, updates, sites allowed the camera and microphone, sites allowed to open links in other apps),
 **Profiles** (Default and each separate profile),
 **Links** (default browser, where links from other apps open), **Shortcuts** and **Advanced**
 (data folder).

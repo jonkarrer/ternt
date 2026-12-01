@@ -39,6 +39,9 @@ pub struct LittleState {
     loading: bool,
     /// The space "Open in Ternt" moves the page to.
     space: String,
+    /// The profile the page is signed in with (the shared one: `None`).
+    #[serde(skip)]
+    profile: Option<String>,
 }
 
 /// Open windows by label.
@@ -96,6 +99,7 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             title: String::new(),
             loading: true,
             space,
+            profile: profile.clone(),
         },
     );
 
@@ -120,7 +124,7 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
         LogicalSize::new(size.width, BAR_HEIGHT),
     )?;
 
-    let page = crate::browser::page_builder(app, page_label(&label), url, profile.as_deref(), None)
+    let page = crate::browser::page_builder(app, page_label(&label), url, profile.as_deref())
         .on_page_load(|webview, payload| {
             let loading = matches!(payload.event(), PageLoadEvent::Started);
             let url = payload.url().to_string();
@@ -209,6 +213,24 @@ fn update(app: &AppHandle, webview: &str, change: impl FnOnce(&mut LittleState))
 pub fn close_page(app: &AppHandle, page: &str) {
     if let Some(window) = app.get_window(window_of(page)) {
         let _ = window.close();
+    }
+}
+
+/// Close the windows signed in with `profile` (it's being deleted).
+pub fn close_with_profile(app: &AppHandle, profile: &str) {
+    let windows: Vec<String> = app
+        .state::<Littles>()
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, state)| state.profile.as_deref() == Some(profile))
+        .map(|(label, _)| label.clone())
+        .collect();
+    for label in windows {
+        if let Some(window) = app.get_window(&label) {
+            let _ = window.close();
+        }
     }
 }
 

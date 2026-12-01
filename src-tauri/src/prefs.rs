@@ -40,6 +40,57 @@ impl Account {
     }
 }
 
+/// What a site may use without asking (Settings → General lists them).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MediaSite {
+    /// `https://meet.google.com`
+    pub origin: String,
+    pub camera: bool,
+    pub microphone: bool,
+}
+
+/// What a page asks to capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    Camera,
+    Microphone,
+    Both,
+}
+
+impl Media {
+    fn camera(self) -> bool {
+        self != Media::Microphone
+    }
+
+    fn microphone(self) -> bool {
+        self != Media::Camera
+    }
+}
+
+/// A site allowed to hand one kind of link to another app without asking
+/// (`https://zoom.us` and `zoommtg`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppLink {
+    pub origin: String,
+    pub scheme: String,
+}
+
+/// Whether an answer for `origin` is kept: only for a site that is who it
+/// says it is (https, or this Mac). On plain http anyone on the network can
+/// answer as the site.
+pub fn remembers(origin: &str) -> bool {
+    let Ok(url) = tauri::Url::parse(origin) else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
+}
+
 /// Terminal text size, in px (⌘+ / ⌘− / ⌘0 in a terminal).
 pub const TERMINAL_FONT_SIZE: f64 = 13.0;
 const MIN_TERMINAL_FONT_SIZE: f64 = 8.0;
@@ -56,9 +107,49 @@ pub struct Prefs {
     /// Link rules: links from other apps that go to a given space
     /// (see `routing`).
     pub link_rules: Vec<crate::routing::LinkRule>,
-    /// Sites allowed the camera and microphone, as origins
-    /// (`https://meet.google.com`); the rest ask first.
-    pub media_sites: Vec<String>,
+    /// Sites allowed the camera, the microphone or both; the rest ask
+    /// first. (`mediaSites`, before 0.25, allowed both for either: dropped,
+    /// so those sites ask again.)
+    pub media_access: Vec<MediaSite>,
+    /// Sites allowed to open another app's links without asking.
+    pub app_links: Vec<AppLink>,
+}
+
+impl Prefs {
+    fn media_allowed(&self, origin: &str, what: Media) -> bool {
+        self.media_access.iter().any(|s| {
+            s.origin == origin
+                && (s.camera || !what.camera())
+                && (s.microphone || !what.microphone())
+        })
+    }
+
+    /// Returns whether anything changed.
+    fn allow_media(&mut self, origin: &str, what: Media) -> bool {
+        if self.media_allowed(origin, what) {
+            return false;
+        }
+        let at = match self.media_access.iter().position(|s| s.origin == origin) {
+            Some(at) => at,
+            None => {
+                self.media_access.push(MediaSite {
+                    origin: origin.to_string(),
+                    ..MediaSite::default()
+                });
+                self.media_access.len() - 1
+            }
+        };
+        let site = &mut self.media_access[at];
+        site.camera |= what.camera();
+        site.microphone |= what.microphone();
+        true
+    }
+
+    fn app_link_allowed(&self, origin: &str, scheme: &str) -> bool {
+        self.app_links
+            .iter()
+            .any(|l| l.origin == origin && l.scheme == scheme)
+    }
 }
 
 impl Default for Prefs {
@@ -69,7 +160,8 @@ impl Default for Prefs {
             terminal_font_size: TERMINAL_FONT_SIZE,
             unload_tabs: true,
             link_rules: Vec::new(),
-            media_sites: Vec::new(),
+            media_access: Vec::new(),
+            app_links: Vec::new(),
         }
     }
 }
@@ -136,16 +228,41 @@ fn store(app: &AppHandle, prefs: Prefs) {
     let _ = app.emit("prefs:changed", prefs);
 }
 
-/// Whether `origin` may use the camera and microphone without asking.
-pub fn media_allowed(app: &AppHandle, origin: &str) -> bool {
-    get(app).media_sites.iter().any(|s| s == origin)
+/// Whether `origin` may capture `what` without asking.
+pub fn media_allowed(app: &AppHandle, origin: &str, what: Media) -> bool {
+    app.state::<Store>()
+        .0
+        .lock()
+        .unwrap()
+        .media_allowed(origin, what)
 }
 
-/// Let `origin` use the camera and microphone from now on.
-pub fn allow_media(app: &AppHandle, origin: &str) {
+/// Let `origin` capture `what` from now on (see `remembers`).
+pub fn allow_media(app: &AppHandle, origin: &str, what: Media) {
     let mut prefs = get(app);
-    if !prefs.media_sites.iter().any(|s| s == origin) {
-        prefs.media_sites.push(origin.to_string());
+    if remembers(origin) && prefs.allow_media(origin, what) {
+        store(app, prefs);
+    }
+}
+
+/// Whether `origin` may open `scheme:` links in another app without asking.
+pub fn app_link_allowed(app: &AppHandle, origin: &str, scheme: &str) -> bool {
+    app.state::<Store>()
+        .0
+        .lock()
+        .unwrap()
+        .app_link_allowed(origin, scheme)
+}
+
+/// Let `origin` open `scheme:` links in another app from now on (see
+/// `remembers`).
+pub fn allow_app_link(app: &AppHandle, origin: &str, scheme: &str) {
+    let mut prefs = get(app);
+    if remembers(origin) && !prefs.app_link_allowed(origin, scheme) {
+        prefs.app_links.push(AppLink {
+            origin: origin.to_string(),
+            scheme: scheme.to_string(),
+        });
         store(app, prefs);
     }
 }
@@ -162,6 +279,40 @@ mod tests {
         assert_eq!(prefs.external_links, LinkTarget::Tab);
         assert_eq!(prefs.account, Account::default());
         assert_eq!(prefs.terminal_font_size, TERMINAL_FONT_SIZE);
+    }
+
+    #[test]
+    fn the_microphone_alone_does_not_allow_the_camera() {
+        let mut prefs = Prefs::default();
+        let site = "https://voice.example";
+        assert!(prefs.allow_media(site, Media::Microphone));
+        assert!(prefs.media_allowed(site, Media::Microphone));
+        assert!(!prefs.media_allowed(site, Media::Camera));
+        assert!(!prefs.media_allowed(site, Media::Both));
+        assert!(!prefs.media_allowed("https://other.example", Media::Microphone));
+        assert!(prefs.allow_media(site, Media::Camera));
+        assert!(prefs.media_allowed(site, Media::Both));
+        assert_eq!(prefs.media_access.len(), 1);
+        assert!(!prefs.allow_media(site, Media::Both));
+    }
+
+    #[test]
+    fn grants_from_before_per_device_access_are_dropped() {
+        let prefs: Prefs =
+            serde_json::from_str(r#"{"mediaSites":["https://meet.example"],"unloadTabs":false}"#)
+                .unwrap();
+        assert!(!prefs.unload_tabs);
+        assert!(!prefs.media_allowed("https://meet.example", Media::Microphone));
+    }
+
+    #[test]
+    fn answers_are_kept_for_https_and_this_mac_only() {
+        assert!(remembers("https://meet.example"));
+        assert!(remembers("http://localhost:8765"));
+        assert!(remembers("http://127.0.0.1"));
+        assert!(!remembers("http://meet.example"));
+        assert!(!remembers("null"));
+        assert!(!remembers(""));
     }
 
     #[test]

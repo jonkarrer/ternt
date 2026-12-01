@@ -594,10 +594,14 @@ pub fn on_new_window(
     app: &AppHandle,
     url: Url,
     features: NewWindowFeatures,
-    opener: Option<u32>,
+    label: &str,
 ) -> NewWindowResponse<tauri::Wry> {
+    let opener = label.strip_prefix("tab-").and_then(|id| id.parse().ok());
     if !is_web_link(&url) {
-        open_in_other_app(app, &url);
+        open_in_other_app(app, label, &url);
+        return NewWindowResponse::Deny;
+    }
+    if !page_may_open(label, &url) {
         return NewWindowResponse::Deny;
     }
     if features.size().is_some() {
@@ -638,25 +642,61 @@ fn is_web_link(url: &Url) -> bool {
     ) || url.scheme() == crate::welcome::SCHEME
 }
 
-/// Hand a link for another app to macOS (Mail for mailto:, Zoom for
-/// zoommtg:…). WebKit alone would drop it: a dead click.
-fn open_in_other_app(app: &AppHandle, url: &Url) {
-    use tauri_plugin_opener::OpenerExt;
+/// Whether a page may have Ternt open `url` in a new tab or window
+/// (`window.open()`, `target=_blank`, a ⌘-click), given the scheme of the
+/// page asking. Narrower than `is_web_link`: Ternt loads the new tab itself,
+/// which skips WebKit's own refusal to let a web page reach `file:`,
+/// `javascript:` and `data:` at the top level. A local file may still open
+/// another (docs on disk).
+fn may_open(from: Option<&str>, url: &Url) -> bool {
+    match url.scheme() {
+        "http" | "https" | "blob" => true,
+        "about" => url.path() == "blank",
+        "file" => from == Some("file"),
+        scheme => scheme == crate::welcome::SCHEME,
+    }
+}
+
+/// `may_open` for the page in view `label`. On the main thread.
+fn page_may_open(label: &str, url: &Url) -> bool {
+    #[cfg(target_os = "macos")]
+    let from = crate::native::page_url(label);
+    #[cfg(not(target_os = "macos"))]
+    let from: Option<Url> = None;
+    may_open(from.as_ref().map(|u| u.scheme()), url)
+}
+
+/// A page in view `label` follows a link for another app (Mail for mailto:,
+/// Zoom for zoommtg:…). WebKit alone would drop it (a dead click); it goes
+/// to macOS once you allow it (`native::ask_other_app`). On the main thread.
+fn open_in_other_app(app: &AppHandle, label: &str, url: &Url) {
     #[cfg(all(debug_assertions, target_os = "macos"))]
     if crate::debug::testing() {
         return crate::debug::record_other_app_link(url);
     }
+    #[cfg(target_os = "macos")]
+    crate::native::ask_other_app(app, label, url.clone());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = label;
+        launch_other_app(app, url);
+    }
+}
+
+/// Hand `url` to macOS, for whichever app opens its kind of link.
+pub fn launch_other_app(app: &AppHandle, url: &Url) {
+    use tauri_plugin_opener::OpenerExt;
     if let Err(err) = app.opener().open_url(url.as_str(), None::<&str>) {
         eprintln!("no app opens {url}: {err}");
     }
 }
 
 /// Navigation hook for every page view (tabs, popups, Little Ternt).
-pub fn on_navigation(app: &AppHandle, url: &Url) -> bool {
+pub fn on_navigation(app: &AppHandle, label: &str, url: &Url) -> bool {
     if is_web_link(url) {
         return true;
     }
-    open_in_other_app(app, url);
+    open_in_other_app(app, label, url);
     false
 }
 
@@ -688,20 +728,21 @@ fn open_popup(
     let label = format!("popup-{}", NEXT_POPUP.fetch_add(1, Ordering::Relaxed));
     let popup_app = app.clone();
     let nav_app = app.clone();
+    let (nav_label, popup_label) = (label.clone(), label.clone());
     let builder = WebviewWindowBuilder::new(
         app,
         label,
         WebviewUrl::External("about:blank".parse().unwrap()),
     )
     .window_features(features)
-    .on_navigation(move |url| on_navigation(&nav_app, url))
+    .on_navigation(move |url| on_navigation(&nav_app, &nav_label, url))
     .on_download(|webview, event| on_download(&webview, event))
     .devtools(true)
     .title(url.host_str().unwrap_or("Ternt"))
     .on_document_title_changed(|window, title| {
         let _ = window.set_title(&title);
     })
-    .on_new_window(move |url, features| on_new_window(&popup_app, url, features, None));
+    .on_new_window(move |url, features| on_new_window(&popup_app, url, features, &popup_label));
     #[cfg(target_os = "macos")]
     let builder = builder.user_agent(USER_AGENT);
     let window = builder.build()?;
@@ -737,44 +778,105 @@ pub fn profile_bytes(hex: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+/// Profiles being deleted, kept on disk until WebKit has let go of each:
+/// one that couldn't be removed this run is removed at the next launch
+/// (`finish_removing_profiles`), rather than leaving its cookies and
+/// sign-ins on disk with no space to show for them.
+fn edit_removals(app: &AppHandle, change: impl FnOnce(&mut Vec<String>)) -> Vec<String> {
+    static EDITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _editing = EDITING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(path) = crate::session::data_dir(app).map(|d| d.join("profiles-to-remove.json"))
+    else {
+        return Vec::new();
+    };
+    let mut list: Vec<String> = match crate::persist::load(&path) {
+        crate::persist::Loaded::Read(list) => list,
+        _ => Vec::new(),
+    };
+    let before = list.clone();
+    change(&mut list);
+    if list != before {
+        let result = serde_json::to_vec(&list)
+            .map_err(std::io::Error::from)
+            .and_then(|data| crate::persist::write(&path, &data, false));
+        if let Err(err) = result {
+            eprintln!("failed to note the profiles to remove: {err}");
+        }
+    }
+    list
+}
+
+/// Try to delete a profile's store now. Returns whether it's gone.
+fn remove_store(app: &AppHandle, profile: &str) -> bool {
+    let Some(bytes) = profile_bytes(profile) else {
+        return true;
+    };
+    match tauri::async_runtime::block_on(app.remove_data_store(bytes)) {
+        Ok(()) => true,
+        // Not there (never used, or removed already) is gone too.
+        Err(_) => tauri::async_runtime::block_on(app.fetch_data_store_identifiers())
+            .is_ok_and(|stores| !stores.contains(&bytes)),
+    }
+}
+
 /// Delete a profile's cookies and storage. WebKit refuses while a webview
-/// still uses the store, so callers close those first.
+/// still uses the store: callers close their tabs first, the Little Ternt
+/// windows on it close here, and a popup still open on it is waited for.
 fn remove_profile(app: &AppHandle, profile: String) {
     crate::history::clear(app, Some(&profile));
-    let Some(bytes) = profile_bytes(&profile) else {
-        return;
-    };
-    let app = app.clone();
-    std::thread::spawn(move || {
-        // Let the webview closes queued before this land first.
-        std::thread::sleep(Duration::from_millis(250));
-        if let Err(err) = tauri::async_runtime::block_on(app.remove_data_store(bytes)) {
-            eprintln!("failed to remove profile {profile}: {err}");
+    crate::little::close_with_profile(app, &profile);
+    edit_removals(app, |list| {
+        if !list.contains(&profile) {
+            list.push(profile.clone());
         }
     });
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Let the webview closes queued before this land first; then give
+        // whatever else holds the store time to close.
+        for wait in [250, 1_000, 5_000, 30_000, 120_000] {
+            std::thread::sleep(Duration::from_millis(wait));
+            if remove_store(&app, &profile) {
+                edit_removals(&app, |list| list.retain(|p| *p != profile));
+                return;
+            }
+        }
+        eprintln!("profile {profile} is still in use: it will be removed at the next launch");
+    });
+}
+
+/// Delete the profiles an earlier run couldn't (see `remove_profile`). Must
+/// not be called from the main thread.
+pub fn finish_removing_profiles(app: &AppHandle) {
+    for profile in edit_removals(app, |_| {}) {
+        // Never one a space uses.
+        if with(app, |s| s.profile_in_use(&profile)) || remove_store(app, &profile) {
+            edit_removals(app, |list| list.retain(|p| *p != profile));
+        }
+    }
 }
 
 // --- Tabs -------------------------------------------------------------------
 
 /// A web page's view, as tabs and Little Ternt windows make it: inspectable,
-/// links and downloads handled here, popups opened (from tab `opener`, if
-/// any), signed in with `profile`.
+/// links and downloads handled here, popups opened, signed in with
+/// `profile`.
 pub fn page_builder(
     app: &AppHandle,
     label: String,
     url: Url,
     profile: Option<&str>,
-    opener: Option<u32>,
 ) -> WebviewBuilder<tauri::Wry> {
     let popup_app = app.clone();
     let nav_app = app.clone();
+    let (nav_label, popup_label) = (label.clone(), label.clone());
     let builder = WebviewBuilder::new(label, WebviewUrl::External(url))
         .zoom_hotkeys_enabled(true)
         // Web pages can be inspected in every build (⌥⌘I, Inspect Element).
         .devtools(true)
-        .on_navigation(move |url| on_navigation(&nav_app, url))
+        .on_navigation(move |url| on_navigation(&nav_app, &nav_label, url))
         .on_download(|webview, event| on_download(&webview, event))
-        .on_new_window(move |url, features| on_new_window(&popup_app, url, features, opener));
+        .on_new_window(move |url, features| on_new_window(&popup_app, url, features, &popup_label));
     #[cfg(target_os = "macos")]
     let builder = {
         let builder = builder.user_agent(USER_AGENT);
@@ -814,7 +916,7 @@ fn load_tab_with(
         None => Url::parse(&url).unwrap_or_else(|_| "about:blank".parse().unwrap()),
     };
 
-    let builder = page_builder(app, tab_label(id), url, profile.as_deref(), Some(id));
+    let builder = page_builder(app, tab_label(id), url, profile.as_deref());
     #[cfg(target_os = "macos")]
     let builder = match configuration {
         Some(configuration) => builder.with_webview_configuration(configuration),
@@ -868,7 +970,10 @@ fn load_tab_with(
 fn close_webview(app: &AppHandle, id: u32) -> tauri::Result<()> {
     if let Some(webview) = app.get_webview(&tab_label(id)) {
         #[cfg(target_os = "macos")]
-        crate::native::unobserve(&webview, id);
+        {
+            crate::native::unobserve(&webview, id);
+            crate::native::page_closing(&webview);
+        }
         webview.close()?;
     }
     crate::history::forget_tab(app, id);
@@ -946,7 +1051,7 @@ pub fn adopt_new_window(
     url: Url,
     configuration: objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>,
 ) -> Option<Webview> {
-    if !is_web_link(&url) {
+    if !page_may_open(&tab_label(opener), &url) {
         return None;
     }
     let id = with(app, |s| {
@@ -984,7 +1089,7 @@ pub fn adopt_new_window(
 /// loaded behind the one you're on, or shown with `front` (⇧). On the main
 /// thread. Returns whether it opened (`false` for a link to another app).
 pub fn open_link_in_new_tab(app: &AppHandle, label: Option<&str>, url: Url, front: bool) -> bool {
-    if !is_web_link(&url) {
+    if !label.is_some_and(|label| page_may_open(label, &url)) {
         return false;
     }
     let opener = label.and_then(|l| l.strip_prefix("tab-")?.parse().ok());
@@ -1158,6 +1263,11 @@ fn activate(app: &AppHandle, id: u32) -> tauri::Result<()> {
     // the terminals' panes, which can reach around a page.
     for view in &views {
         view.show()?;
+        // Dialogs its page asked for while it was in the background.
+        #[cfg(target_os = "macos")]
+        if view.label() != TERM_WEBVIEW {
+            crate::native::page_shown(view);
+        }
     }
     #[cfg(target_os = "macos")]
     if let Some(term) = views.iter().find(|v| v.label() == TERM_WEBVIEW) {
@@ -1385,8 +1495,8 @@ pub fn split_with_new_terminal(app: &AppHandle) -> tauri::Result<()> {
             .into_iter()
             .find_map(|place| s.place_tab(id, active, place));
         if placed.is_none() {
-            s.remove_tab(id);
-            s.closed.pop();
+            // Never shown: it doesn't go through Recently Closed.
+            s.tabs.retain(|t| t.id != id);
         }
         placed.map(|_| id)
     });
@@ -2425,6 +2535,34 @@ mod tests {
         assert_eq!(ProfileChoice::parse("space-"), None);
         assert_eq!(ProfileChoice::parse("space-x"), None);
         assert_eq!(ProfileChoice::parse(""), None);
+    }
+
+    #[test]
+    fn pages_open_only_web_pages_in_new_tabs() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        let web = Some("https");
+        for ok in [
+            "https://example.com/a",
+            "http://example.com",
+            "about:blank",
+            "blob:https://example.com/1234",
+            "ternt://license/",
+        ] {
+            assert!(super::may_open(web, &url(ok)), "{ok}");
+        }
+        for refused in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "about:srcdoc",
+            "mailto:a@example.com",
+        ] {
+            assert!(!super::may_open(web, &url(refused)), "{refused}");
+            assert!(!super::may_open(None, &url(refused)), "{refused}");
+        }
+        // A file on disk may open another, and nothing else gains by it.
+        assert!(super::may_open(Some("file"), &url("file:///tmp/b.html")));
+        assert!(!super::may_open(Some("file"), &url("javascript:alert(1)")));
     }
 
     #[test]

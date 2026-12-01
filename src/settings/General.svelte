@@ -1,12 +1,17 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { browser } from "../lib/browser";
+  import { browser, type AppLink, type MediaSite } from "../lib/browser";
   import { updates, watchUpdates } from "../lib/updates.svelte";
 
   let version = $state("");
   let unloadTabs = $state(true);
-  /** Sites allowed the camera and microphone. */
-  let mediaSites = $state<string[]>([]);
+  /** Sites allowed the camera, the microphone or both. */
+  let mediaAccess = $state<MediaSite[]>([]);
+  /** Sites allowed to open a kind of link in another app. */
+  let appLinks = $state<AppLink[]>([]);
+  const site = (origin: string) => origin.replace(/^https:\/\//, "");
+  const uses = (s: MediaSite) =>
+    s.camera && s.microphone ? "Camera and microphone" : s.camera ? "Camera" : "Microphone";
   watchUpdates();
   const status = $derived(updates.status);
 
@@ -15,7 +20,8 @@
     const load = () =>
       browser.getPrefs().then((p) => {
         unloadTabs = p.unloadTabs;
-        mediaSites = p.mediaSites;
+        mediaAccess = p.mediaAccess;
+        appLinks = p.appLinks;
       });
     load();
     // A site allowed in a tab while Settings is open.
@@ -23,9 +29,14 @@
     return () => window.removeEventListener("focus", load);
   });
 
-  function forgetSite(site: string) {
-    mediaSites = mediaSites.filter((s) => s !== site);
-    browser.updatePrefs({ mediaSites });
+  function forgetSite(origin: string) {
+    mediaAccess = mediaAccess.filter((s) => s.origin !== origin);
+    browser.updatePrefs({ mediaAccess });
+  }
+
+  function forgetAppLink(link: AppLink) {
+    appLinks = appLinks.filter((l) => l !== link);
+    browser.updatePrefs({ appLinks });
   }
 
   function setUnloadTabs(event: Event) {
@@ -88,14 +99,33 @@
 
 <h2>Camera and microphone</h2>
 <p class="caption">
-  A site asks the first time it wants your camera or microphone (a call joining, say). These are the sites you've
-  allowed: remove one to have it ask again. Sharing your screen always asks, in macOS's picker.
+  A site asks the first time it wants your camera or microphone (a call joining, say), and for each separately.
+  These are the sites you've allowed: remove one to have it ask again. Sharing your screen always asks, in macOS's
+  picker.
 </p>
 <div class="card media">
-  {#each mediaSites as site (site)}
+  {#each mediaAccess as s (s.origin)}
     <div class="row site">
-      <span class="origin">{site.replace(/^https:\/\//, "")}</span>
-      <button class="button" onclick={() => forgetSite(site)}>Remove</button>
+      <span class="origin">{site(s.origin)}</span>
+      <span class="what">{uses(s)}</span>
+      <button class="button" onclick={() => forgetSite(s.origin)}>Remove</button>
+    </div>
+  {:else}
+    <div class="row"><span class="none">None yet.</span></div>
+  {/each}
+</div>
+
+<h2>Links to other apps</h2>
+<p class="caption">
+  A page asks before it opens a link in another app (a meeting in Zoom, an address in Mail). These are the sites
+  you've told Ternt to always allow: remove one to have it ask again.
+</p>
+<div class="card app-links">
+  {#each appLinks as link (link.origin + " " + link.scheme)}
+    <div class="row site">
+      <span class="origin">{site(link.origin)}</span>
+      <span class="what">{link.scheme}: links</span>
+      <button class="button" onclick={() => forgetAppLink(link)}>Remove</button>
     </div>
   {:else}
     <div class="row"><span class="none">None yet.</span></div>
@@ -110,7 +140,11 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .none {
+  .none,
+  .what {
     color: var(--text-muted);
+  }
+  .what {
+    white-space: nowrap;
   }
 </style>

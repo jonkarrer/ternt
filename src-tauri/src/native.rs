@@ -1245,6 +1245,8 @@ fn prepare_page_view(webview: tauri::webview::PlatformWebview, label: String) {
         labels.retain(|(view, l)| *view != webview.inner() as usize && *l != label);
         labels.push((webview.inner() as usize, label));
     }
+    // A freed view's address again: its page's dialogs aren't this one's.
+    forget_dialogs(webview.inner() as usize);
     unsafe {
         let view = &*(webview.inner() as *const AnyObject);
         let config: *mut AnyObject = msg_send![view, configuration];
@@ -1274,6 +1276,43 @@ fn page_label(view: &AnyObject) -> Option<String> {
         .iter()
         .find(|(v, _)| *v == view)
         .map(|(_, label)| label.clone())
+}
+
+/// Page view `label`'s `WKWebView`, while it's open. On the main thread.
+fn page_view(label: &str) -> Option<&'static AnyObject> {
+    let view = PAGE_LABELS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, l)| l == label)
+        .map(|(view, _)| *view)?;
+    let open = APP.get()?.get_webview(label).is_some();
+    // SAFETY: the view lives as long as its webview, and we're on its thread.
+    open.then(|| unsafe { &*(view as *const AnyObject) })
+}
+
+/// The page showing in `view`.
+unsafe fn view_url(view: &AnyObject) -> Option<tauri::Url> {
+    unsafe {
+        let url: *mut NSURL = msg_send![view, URL];
+        tauri::Url::parse(&url.as_ref()?.absoluteString()?.to_string()).ok()
+    }
+}
+
+/// The page showing in page view `label`. On the main thread.
+pub fn page_url(label: &str) -> Option<tauri::Url> {
+    caught_or(None, || unsafe { view_url(page_view(label)?) })
+}
+
+/// Whether `view` is a tab's page that isn't on screen (a background tab).
+unsafe fn off_screen_tab(view: &AnyObject) -> bool {
+    unsafe {
+        if !page_label(view).is_some_and(|l| l.starts_with("tab-")) {
+            return false;
+        }
+        let window: *mut AnyObject = msg_send![view, window];
+        window.is_null() || msg_send![view, isHiddenOrHasHiddenAncestor]
+    }
 }
 
 /// The URL a navigation action asks for (empty for `window.open()`).
@@ -1370,20 +1409,25 @@ unsafe extern "C-unwind" fn media_permission(
         let Some(app) = APP.get() else {
             return false;
         };
+        use crate::prefs::Media;
         let (origin, host) = origin_string(origin);
-        if crate::prefs::media_allowed(app, &origin) {
+        let (media, what) = match kind {
+            CAPTURE_CAMERA => (Media::Camera, "camera"),
+            CAPTURE_MICROPHONE => (Media::Microphone, "microphone"),
+            _ => (Media::Both, "camera and microphone"),
+        };
+        if crate::prefs::media_allowed(app, &origin, media) {
             decision.call((PERMISSION_GRANT,));
             return true;
         }
-        let what = match kind {
-            CAPTURE_CAMERA => "camera",
-            CAPTURE_MICROPHONE => "microphone",
-            _ => "camera and microphone",
-        };
         let alert: Retained<AnyObject> = msg_send![objc2::class!(NSAlert), new];
         let title = format!("Allow {host} to use your {what}?");
         let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(&title)];
-        let info = "Ternt remembers your answer for this site. Settings → General lists the sites you've allowed.";
+        let info = if crate::prefs::remembers(&origin) {
+            "Ternt remembers if you allow it. Settings → General lists the sites you've allowed, and what each may use."
+        } else {
+            "Ternt asks each time: this site isn't on a secure (https) connection."
+        };
         let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(info)];
         let _: *mut AnyObject =
             msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Allow")];
@@ -1393,7 +1437,7 @@ unsafe extern "C-unwind" fn media_permission(
         let app = app.clone();
         js_dialog_show(web_view, &alert, move |allow| {
             if allow {
-                crate::prefs::allow_media(&app, &origin);
+                crate::prefs::allow_media(&app, &origin, media);
             }
             decision.call((if allow {
                 PERMISSION_GRANT
@@ -1697,9 +1741,63 @@ unsafe fn js_dialog_alert(
     }
 }
 
-/// Show `alert` as a sheet on `web_view`'s window (modal if it has none);
-/// `done` gets whether OK was chosen.
-unsafe fn js_dialog_show(web_view: &AnyObject, alert: &AnyObject, done: impl Fn(bool) + 'static) {
+/// A dialog waiting for its tab to come on screen.
+struct WaitingDialog {
+    view: usize,
+    alert: Retained<AnyObject>,
+    done: std::rc::Rc<dyn Fn(bool)>,
+}
+
+/// What a page view's dialogs have come to.
+#[derive(Default)]
+struct PageDialogs {
+    /// The site that showed them (another site starts over).
+    host: String,
+    shown: u32,
+    /// "Don't let … show more dialogs" was ticked.
+    muted: bool,
+}
+
+thread_local! {
+    /// Dialogs of tabs that aren't on screen, oldest first. A background
+    /// tab's sheet would cover the page you're on, and a page asking in a
+    /// loop would lock the window from a tab you can't see.
+    static WAITING_DIALOGS: RefCell<Vec<WaitingDialog>> = const { RefCell::new(Vec::new()) };
+    static PAGE_DIALOGS: RefCell<HashMap<usize, PageDialogs>> = RefCell::new(HashMap::new());
+    /// Page views not to ask about another app's links for, until when
+    /// (see `ask_other_app`).
+    static OTHER_APP_QUIET: RefCell<HashMap<usize, std::time::Instant>> = RefCell::new(HashMap::new());
+}
+
+/// Show `alert` as a sheet on `web_view`'s window (modal if it has none),
+/// once its tab is on screen; `done` gets whether the first button (OK) was
+/// chosen.
+unsafe fn js_dialog_show(
+    web_view: &AnyObject,
+    alert: &Retained<AnyObject>,
+    done: impl Fn(bool) + 'static,
+) {
+    let done: std::rc::Rc<dyn Fn(bool)> = std::rc::Rc::new(done);
+    unsafe {
+        if off_screen_tab(web_view) {
+            WAITING_DIALOGS.with_borrow_mut(|waiting| {
+                waiting.push(WaitingDialog {
+                    view: web_view as *const AnyObject as usize,
+                    alert: alert.clone(),
+                    done,
+                })
+            });
+        } else {
+            js_dialog_present(web_view, alert, done);
+        }
+    }
+}
+
+unsafe fn js_dialog_present(
+    web_view: &AnyObject,
+    alert: &AnyObject,
+    done: std::rc::Rc<dyn Fn(bool)>,
+) {
     const FIRST_BUTTON: isize = 1000; // NSAlertFirstButtonReturn
     unsafe {
         let window: *mut AnyObject = msg_send![web_view, window];
@@ -1715,6 +1813,198 @@ unsafe fn js_dialog_show(web_view: &AnyObject, alert: &AnyObject, done: impl Fn(
             }
         }
     }
+}
+
+/// The dialogs waiting on page view `view`, taken off the list.
+fn take_waiting_dialogs(view: usize) -> Vec<WaitingDialog> {
+    WAITING_DIALOGS.with_borrow_mut(|waiting| {
+        let (taken, kept) = std::mem::take(waiting)
+            .into_iter()
+            .partition(|dialog| dialog.view == view);
+        *waiting = kept;
+        taken
+    })
+}
+
+/// A tab's page came on screen: show the dialogs it asked for meanwhile.
+pub fn page_shown(webview: &Webview) {
+    let _ = webview.with_webview(|platform| {
+        caught(|| unsafe {
+            let view = &*(platform.inner() as *const AnyObject);
+            for dialog in take_waiting_dialogs(platform.inner() as usize) {
+                js_dialog_present(view, &dialog.alert, dialog.done);
+            }
+        });
+    });
+}
+
+/// A page view is about to close: its waiting dialogs are answered (as
+/// cancelled; WebKit raises if a dialog's handler is never called) and
+/// what was kept about it goes.
+pub fn page_closing(webview: &Webview) {
+    let _ = webview.with_webview(|platform| {
+        caught(|| {
+            let view = platform.inner() as usize;
+            for dialog in take_waiting_dialogs(view) {
+                (dialog.done)(false);
+            }
+            forget_dialogs(view);
+        });
+    });
+}
+
+fn forget_dialogs(view: usize) {
+    PAGE_DIALOGS.with_borrow_mut(|pages| pages.remove(&view));
+    OTHER_APP_QUIET.with_borrow_mut(|quiet| quiet.remove(&view));
+}
+
+/// The host of the page in `view` ("" for a blank or local one).
+unsafe fn view_host(view: &AnyObject) -> String {
+    unsafe { view_url(view) }
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// Count a dialog `web_view`'s page is about to show with `alert`. From the
+/// second, the sheet offers to stop them: a page asking in a loop otherwise
+/// keeps the window for good. Returns `false` if the page was told to stop
+/// (answer for it, show nothing).
+unsafe fn js_dialog_begin(web_view: &AnyObject, alert: &AnyObject) -> bool {
+    unsafe {
+        let host = view_host(web_view);
+        let offer = PAGE_DIALOGS.with_borrow_mut(|pages| {
+            let page = pages
+                .entry(web_view as *const AnyObject as usize)
+                .or_default();
+            if page.host != host {
+                *page = PageDialogs {
+                    host: host.clone(),
+                    ..PageDialogs::default()
+                };
+            }
+            if page.muted {
+                return None;
+            }
+            page.shown += 1;
+            Some(page.shown > 1)
+        });
+        let Some(offer) = offer else {
+            return false;
+        };
+        if offer {
+            let who = if host.is_empty() { "this page" } else { &host };
+            let title = format!("Don\u{2019}t let {who} show more dialogs");
+            let _: () = msg_send![alert, setShowsSuppressionButton: true];
+            let button: *mut AnyObject = msg_send![alert, suppressionButton];
+            if let Some(button) = button.as_ref() {
+                let _: () = msg_send![button, setTitle: &*NSString::from_str(&title)];
+            }
+        }
+        true
+    }
+}
+
+/// Whether `alert`'s checkbox was ticked.
+unsafe fn suppression_ticked(alert: &AnyObject) -> bool {
+    unsafe {
+        let shows: bool = msg_send![alert, showsSuppressionButton];
+        if !shows {
+            return false;
+        }
+        let button: *mut AnyObject = msg_send![alert, suppressionButton];
+        match button.as_ref() {
+            Some(button) => {
+                let state: isize = msg_send![button, state];
+                state == 1
+            }
+            None => false,
+        }
+    }
+}
+
+/// A page's dialog was answered: stop its dialogs if asked to.
+unsafe fn js_dialog_end(view: usize, alert: &AnyObject) {
+    if unsafe { suppression_ticked(alert) } {
+        PAGE_DIALOGS.with_borrow_mut(|pages| {
+            if let Some(page) = pages.get_mut(&view) {
+                page.muted = true;
+            }
+        });
+    }
+}
+
+// --- Links for other apps ------------------------------------------------------
+
+/// A page in view `label` follows a link another app opens (mailto:,
+/// zoommtg:…): ask first, in a sheet like Safari's, unless the site was
+/// allowed that kind of link for good. A page could otherwise launch any app
+/// on this Mac that takes links, as often as it liked, without a click. A
+/// background tab isn't asked for at all, and a refused page waits a few
+/// seconds before it can ask again. On the main thread.
+pub fn ask_other_app(app: &AppHandle, label: &str, url: tauri::Url) {
+    /// How long a refused page can't ask again.
+    const QUIET: std::time::Duration = std::time::Duration::from_secs(5);
+    caught(|| unsafe {
+        let Some(view) = page_view(label) else {
+            return;
+        };
+        if off_screen_tab(view) {
+            return;
+        }
+        let key = view as *const AnyObject as usize;
+        let page = view_url(view);
+        let origin = page
+            .as_ref()
+            .map(|page| page.origin().ascii_serialization())
+            .unwrap_or_default();
+        let scheme = url.scheme().to_string();
+        if crate::prefs::app_link_allowed(app, &origin, &scheme) {
+            return browser::launch_other_app(app, &url);
+        }
+        let now = std::time::Instant::now();
+        if OTHER_APP_QUIET.with_borrow(|quiet| quiet.get(&key).is_some_and(|until| now < *until)) {
+            return;
+        }
+        let host = page
+            .as_ref()
+            .and_then(|page| page.host_str())
+            .unwrap_or_default();
+        let who = if host.is_empty() { "this page" } else { host };
+        let alert: Retained<AnyObject> = msg_send![objc2::class!(NSAlert), new];
+        let title = format!("Allow {who} to open a {scheme}: link in another app?");
+        let _: () = msg_send![&*alert, setMessageText: &*NSString::from_str(&title)];
+        let info = "The link leaves Ternt for whichever app on this Mac opens that kind of link.";
+        let _: () = msg_send![&*alert, setInformativeText: &*NSString::from_str(info)];
+        let _: *mut AnyObject =
+            msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Allow")];
+        let _: *mut AnyObject =
+            msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("Don\u{2019}t Allow")];
+        if crate::prefs::remembers(&origin) {
+            let always = format!("Always allow {who} to open {scheme}: links");
+            let _: () = msg_send![&*alert, setShowsSuppressionButton: true];
+            let button: *mut AnyObject = msg_send![&*alert, suppressionButton];
+            if let Some(button) = button.as_ref() {
+                let _: () = msg_send![button, setTitle: &*NSString::from_str(&always)];
+            }
+        }
+        // One sheet at a time: quiet until this one is answered.
+        OTHER_APP_QUIET.with_borrow_mut(|quiet| {
+            quiet.insert(key, now + std::time::Duration::from_secs(86400))
+        });
+        let (app, sheet) = (app.clone(), alert.clone());
+        js_dialog_show(view, &alert, move |allow| {
+            OTHER_APP_QUIET.with_borrow_mut(|quiet| match allow {
+                true => quiet.remove(&key),
+                false => quiet.insert(key, std::time::Instant::now() + QUIET),
+            });
+            if allow {
+                if suppression_ticked(&sheet) {
+                    crate::prefs::allow_app_link(&app, &origin, &scheme);
+                }
+                browser::launch_other_app(&app, &url);
+            }
+        });
+    });
 }
 
 /// The "window" a page sees (`outerWidth`, `outerHeight`, `screenX`,
@@ -1771,7 +2061,14 @@ unsafe extern "C-unwind" fn js_alert(
     caught(|| unsafe {
         let alert = js_dialog_alert(frame, message, false);
         let completion = completion.copy();
-        js_dialog_show(web_view, &alert, move |_| completion.call(()));
+        if !js_dialog_begin(web_view, &alert) {
+            return completion.call(());
+        }
+        let (view, sheet) = (web_view as *const AnyObject as usize, alert.clone());
+        js_dialog_show(web_view, &alert, move |_| {
+            js_dialog_end(view, &sheet);
+            completion.call(())
+        });
     });
 }
 
@@ -1786,7 +2083,12 @@ unsafe extern "C-unwind" fn js_confirm(
     caught(|| unsafe {
         let alert = js_dialog_alert(frame, message, true);
         let completion = completion.copy();
+        if !js_dialog_begin(web_view, &alert) {
+            return completion.call((objc2::runtime::Bool::new(false),));
+        }
+        let (view, sheet) = (web_view as *const AnyObject as usize, alert.clone());
         js_dialog_show(web_view, &alert, move |ok| {
+            js_dialog_end(view, &sheet);
             completion.call((objc2::runtime::Bool::new(ok),))
         });
     });
@@ -1803,6 +2105,9 @@ unsafe extern "C-unwind" fn js_prompt(
 ) {
     caught(|| unsafe {
         let alert = js_dialog_alert(frame, prompt, true);
+        if !js_dialog_begin(web_view, &alert) {
+            return completion.call((ptr::null_mut(),));
+        }
         let field: objc2::rc::Allocated<AnyObject> = msg_send![objc2::class!(NSTextField), alloc];
         let field: Retained<AnyObject> = msg_send![field, initWithFrame: NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(260.0, 24.0))];
         if let Some(text) = default_text.as_ref() {
@@ -1812,7 +2117,9 @@ unsafe extern "C-unwind" fn js_prompt(
         let alert_window: *mut AnyObject = msg_send![&*alert, window];
         let _: () = msg_send![&*alert_window, setInitialFirstResponder: &*field];
         let completion = completion.copy();
+        let (view, sheet) = (web_view as *const AnyObject as usize, alert.clone());
         js_dialog_show(web_view, &alert, move |ok| {
+            js_dialog_end(view, &sheet);
             if ok {
                 let text: *mut NSString = msg_send![&*field, stringValue];
                 completion.call((text,));
@@ -1865,6 +2172,30 @@ pub async fn page_icon_links(webview: &Webview) -> Option<String> {
         .await
         .ok()?
         .ok()?
+}
+
+// --- Key repeat ----------------------------------------------------------------
+//
+// macOS shows the accent picker when a letter is held, rather than repeating
+// it. That's wrong in a terminal (holding `j` in vim, `-` for a rule) and few
+// expect it in a browser either. Registered defaults are the lowest-priority
+// domain, so someone who set `ApplePressAndHoldEnabled` themselves (globally
+// or for Ternt) still gets their choice. Must run before any text input.
+
+/// Make held keys repeat instead of showing the accent picker.
+pub fn prefer_key_repeat() {
+    unsafe {
+        let defaults: *mut AnyObject =
+            msg_send![objc2::class!(NSUserDefaults), standardUserDefaults];
+        let key = NSString::from_str("ApplePressAndHoldEnabled");
+        let no: *mut AnyObject = msg_send![objc2::class!(NSNumber), numberWithBool: false];
+        let dict: *mut AnyObject = msg_send![
+            objc2::class!(NSDictionary),
+            dictionaryWithObject: no,
+            forKey: &*key
+        ];
+        let _: () = msg_send![defaults, registerDefaults: dict];
+    }
 }
 
 #[cfg(test)]

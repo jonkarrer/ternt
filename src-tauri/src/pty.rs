@@ -34,6 +34,8 @@ struct Pipe {
     data: Vec<u8>,
     unacked: usize,
     closed: bool,
+    /// The pane was closed (`stop`): what's left is for nobody.
+    stopped: bool,
     channel: Option<Channel<InvokeResponseBody>>,
 }
 
@@ -204,6 +206,9 @@ fn spawn(app: &AppHandle, key: Key, cols: u16, rows: u16) -> Result<Session, Str
             while pipe.data.len() > MAX_BUFFERED && !pipe.closed {
                 pipe = out.changed.wait(pipe).unwrap();
             }
+            if pipe.stopped {
+                break;
+            }
             pipe.data.extend_from_slice(&buf[..n]);
             out.changed.notify_all();
         }
@@ -221,13 +226,13 @@ fn spawn(app: &AppHandle, key: Key, cols: u16, rows: u16) -> Result<Session, Str
                     let ready = !pipe.data.is_empty()
                         && pipe.unacked < MAX_UNACKED
                         && pipe.channel.is_some();
-                    if ready || (pipe.closed && pipe.data.is_empty()) {
+                    if ready || pipe.stopped || (pipe.closed && pipe.data.is_empty()) {
                         break;
                     }
                     pipe = out.changed.wait(pipe).unwrap();
                 }
-                if pipe.data.is_empty() {
-                    break; // closed and drained
+                if pipe.stopped || pipe.data.is_empty() {
+                    break; // the pane was closed, or closed and drained
                 }
                 let chunk = std::mem::take(&mut pipe.data);
                 pipe.unacked += chunk.len();
@@ -268,6 +273,8 @@ fn stop(mut session: Session) {
     let _ = session.killer.kill();
     let mut pipe = session.output.lock();
     pipe.closed = true;
+    pipe.stopped = true;
+    pipe.data = Vec::new();
     pipe.channel = None;
     session.output.changed.notify_all();
 }

@@ -173,8 +173,23 @@ export interface Prefs {
   /** Link rules: links from other apps matching a rule open in its
       space (first match wins; src-tauri/src/routing.rs). */
   linkRules: LinkRule[];
-  /** Sites allowed the camera and microphone (origins); the rest ask. */
-  mediaSites: string[];
+  /** Sites allowed the camera, the microphone or both; the rest ask. */
+  mediaAccess: MediaSite[];
+  /** Sites allowed to open one kind of link in another app without asking. */
+  appLinks: AppLink[];
+}
+
+export interface MediaSite {
+  /** `https://meet.google.com` */
+  origin: string;
+  camera: boolean;
+  microphone: boolean;
+}
+
+export interface AppLink {
+  origin: string;
+  /** `zoommtg`, `mailto`… */
+  scheme: string;
 }
 
 export interface LinkRule {

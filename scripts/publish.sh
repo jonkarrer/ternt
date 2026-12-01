@@ -106,7 +106,13 @@ build() {
     # errSecInternalComponent.
     sign_keychain=$HOME/Library/Keychains/ternt-sign.keychain-db
     if [[ -f $sign_keychain && -f ~/.tauri/ternt-sign.keychain.password ]]; then
-      security unlock-keychain -p "$(cat ~/.tauri/ternt-sign.keychain.password)" $sign_keychain
+      # The password goes in on stdin: as an argument, `ps` shows it to every
+      # process on this Mac while `security` runs.
+      password=$(<~/.tauri/ternt-sign.keychain.password)
+      password=${password//\\/\\\\}
+      password=${password//\"/\\\"}
+      printf 'unlock-keychain -p "%s" "%s"\n' "$password" "$sign_keychain" | security -i
+      unset password
       security set-keychain-settings $sign_keychain # no auto-lock
     fi
     # Developer ID: signs the app; an App Store Connect API key (the one bernt and

@@ -40,3 +40,23 @@ One window, several native webviews (see `src-tauri/src/browser.rs`):
 - **What a removed feature left behind** (`src-tauri/src/retired.rs`): Ternt had an AI agent up
   to v0.23. Each launch deletes its API keys from the Keychain and its `agents/` folder, since
   nothing in the app can show or manage them any more.
+
+## What a web page can't do
+
+Pages are untrusted; the UI webviews are not. The lines between them:
+
+- **Commands**: every `#[tauri::command]` goes through `commands()` in `lib.rs`, which refuses
+  callers that aren't a UI webview (`is_ui_webview`, the same list as
+  `capabilities/default.json`). Taking Tauri's bridge script out of page views
+  (`native::prepare_page`) is for compatibility, not the guard.
+- **New tabs and windows**: a page may have Ternt open http, https, blob and `about:blank` only
+  (`browser::may_open`); `file:`, `javascript:` and `data:` are refused, as WebKit refuses them
+  for a page's own navigation. A file on disk may open another.
+- **Other apps**: a link for another app asks first (`native::ask_other_app`), per site and
+  scheme, never from a background tab, and not again for a few seconds after a refusal.
+- **Camera and microphone**: asked and remembered per site and per device (`prefs::MediaSite`),
+  and remembered only for https or this Mac (`prefs::remembers`).
+- **Dialogs**: a background tab's wait for the tab (`native::js_dialog_show`); from the second,
+  the sheet can stop the page showing more.
+- **Deleted profiles**: a store WebKit won't release yet is noted in `profiles-to-remove.json`
+  and removed at the next launch (`browser::finish_removing_profiles`).
