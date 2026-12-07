@@ -29,6 +29,8 @@ click needed. *Ternt → Check for Updates…* checks right away and answers on 
 | ⌘W / ⇧⌘T | Close tab (unloads pinned tabs; closes the focused pane of a split terminal) / reopen closed tab |
 | ⌃Tab / ⌃⇧Tab, ⌘1–⌘9 | Switch tabs |
 | ⌘[ / ⌘] / ⌘R | Back / forward / reload (in a split terminal, ⌘[ / ⌘] move between panes) |
+| ⇧⌘R | Reload without the cache (hard refresh) |
+| ⌘F / ⌘G / ⇧⌘G | Find in page / next match / previous match (⌘E finds the selected text; Esc closes the bar) |
 | ⌥⌘I | Developer Tools: the Web Inspector for the page, in its own window (right-click → Inspect Element works too) |
 | ⌘D / ⇧⌘D | Split the terminal: a new pane to the right / below |
 | ⌘+ / ⌘− / ⌘0 | Terminal text bigger / smaller / back to normal (every terminal; remembered) |
@@ -90,6 +92,9 @@ tab. The layout is saved with the session (with fresh shells on relaunch).
 **Copying from a terminal**: select and ⌘C (with nothing selected, ⌘C leaves the clipboard
 alone). When a program has the mouse (tmux, vim…), ⌥-drag selects. Programs that copy for you
 (tmux, vim, Claude Code, also over ssh) reach the clipboard too (OSC 52); they can't read it.
+
+**Typing is plain**, in pages too: a held key repeats (no accent picker; ⌥e then e types é),
+and macOS doesn't capitalize after a period or turn two spaces into ". ".
 
 **Shift+Enter** types a new line rather than submitting (in Claude Code, for one), like ⌥Enter.
 

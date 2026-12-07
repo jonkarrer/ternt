@@ -5,11 +5,11 @@ use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyObject, NSObject},
+    runtime::{AnyObject, NSObject, NSObjectProtocol},
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBox, NSBoxType, NSColor, NSEvent, NSResponder, NSTitlePosition,
-    NSView, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSBox, NSBoxType, NSColor, NSEvent, NSResponder,
+    NSTextFinderBarContainer, NSTitlePosition, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
     NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSize,
@@ -356,6 +356,179 @@ pub fn style_content(webview: &Webview, corner_radius: f64, swipe: bool) {
     });
 }
 
+/// Reload the page from the network, skipping the cache (⇧⌘R).
+pub fn reload_from_origin(webview: &Webview) {
+    let _ = webview.with_webview(|platform| unsafe {
+        let view = view(platform.inner());
+        let _: *mut AnyObject = msg_send![view, reloadFromOrigin];
+    });
+}
+
+// --- Find in page ---------------------------------------------------------------
+//
+// WKWebView can be searched (it's an `NSTextFinderClient`) but brings no find
+// bar and no ⌘F of its own. Each page gets an `NSTextFinder` when first
+// searched, with the page as its client and a `FindBarHost` holding the bar:
+// across the top of the page, which macOS 26 moves down by the bar's height
+// (`obscuredContentInsets`); before that the bar covers the page's top.
+
+/// What ⌘F, ⌘G, ⇧⌘G and ⌘E ask the find bar to do (`NSTextFinderAction`).
+#[derive(Clone, Copy, Debug)]
+pub enum Find {
+    Show = 1,
+    Next = 2,
+    Previous = 3,
+    UseSelection = 7,
+}
+
+struct FindBarIvars {
+    page: objc2::rc::Weak<NSView>,
+    bar: RefCell<Option<Retained<NSView>>>,
+    visible: std::cell::Cell<bool>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and we don't impl Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TerntFindBarHost"]
+    #[ivars = FindBarIvars]
+    struct FindBarHost;
+
+    unsafe impl NSObjectProtocol for FindBarHost {}
+
+    unsafe impl NSTextFinderBarContainer for FindBarHost {
+        #[unsafe(method_id(findBarView))]
+        fn find_bar_view(&self) -> Option<Retained<NSView>> {
+            self.ivars().bar.borrow().clone()
+        }
+
+        #[unsafe(method(setFindBarView:))]
+        fn set_find_bar_view(&self, bar: Option<&NSView>) {
+            if let Some(old) = self.ivars().bar.replace(bar.map(|b| b.retain())) {
+                old.removeFromSuperview();
+            }
+            self.place();
+        }
+
+        #[unsafe(method(isFindBarVisible))]
+        fn is_find_bar_visible(&self) -> bool {
+            self.ivars().visible.get()
+        }
+
+        #[unsafe(method(setFindBarVisible:))]
+        fn set_find_bar_visible(&self, visible: bool) {
+            self.ivars().visible.set(visible);
+            self.place();
+        }
+
+        #[unsafe(method(findBarViewDidChangeHeight))]
+        fn find_bar_view_did_change_height(&self) {
+            self.place();
+        }
+
+        #[unsafe(method_id(contentView))]
+        fn content_view(&self) -> Option<Retained<NSView>> {
+            self.ivars().page.load()
+        }
+    }
+);
+
+impl FindBarHost {
+    /// Put the bar across the top of the page, or take it away.
+    fn place(&self) {
+        let Some(page) = self.ivars().page.load() else {
+            return;
+        };
+        let bar = self.ivars().bar.borrow().clone();
+        let mut height = 0.0;
+        if let Some(bar) = bar {
+            if self.ivars().visible.get() {
+                // WKWebView is flipped: y = 0 is the top.
+                height = bar.frame().size.height;
+                let width = page.bounds().size.width;
+                bar.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(width, height),
+                ));
+                bar.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                if unsafe { bar.superview() }.as_deref() != Some(&*page) {
+                    page.addSubview(&bar);
+                }
+            } else {
+                bar.removeFromSuperview();
+            }
+        }
+        unsafe {
+            let insets = objc2::sel!(setObscuredContentInsets:);
+            let can: bool = msg_send![&*page, respondsToSelector: insets];
+            if can {
+                let insets = objc2_foundation::NSEdgeInsets {
+                    top: height,
+                    left: 0.0,
+                    bottom: 0.0,
+                    right: 0.0,
+                };
+                let _: () = msg_send![&*page, setObscuredContentInsets: insets];
+            }
+        }
+    }
+}
+
+/// A page's `NSTextFinder` and the host of its bar (the finder holds both
+/// weakly).
+type Finder = (Retained<AnyObject>, Retained<FindBarHost>);
+
+thread_local! {
+    // Main-thread only. Keyed by the page's view; dropped in `page_closing`.
+    static FINDERS: RefCell<HashMap<usize, Finder>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Show the page's find bar, or move between its matches.
+pub fn find(webview: &Webview, action: Find) {
+    let _ = webview.with_webview(move |platform| {
+        caught(|| unsafe {
+            let mtm = MainThreadMarker::new().expect("with_webview runs on the main thread");
+            let page = view(platform.inner());
+            let key = platform.inner() as usize;
+            let finder = FINDERS.with_borrow_mut(|finders| {
+                finders
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let host: Retained<FindBarHost> = msg_send![
+                            super(FindBarHost::alloc(mtm).set_ivars(FindBarIvars {
+                                page: objc2::rc::Weak::from(page),
+                                bar: RefCell::new(None),
+                                visible: std::cell::Cell::new(false),
+                            })),
+                            init
+                        ];
+                        let finder: Retained<AnyObject> =
+                            msg_send![objc2::class!(NSTextFinder), new];
+                        let _: () = msg_send![&*finder, setClient: page];
+                        let _: () = msg_send![&*finder, setFindBarContainer: &*host];
+                        let _: () = msg_send![&*finder, setIncrementalSearchingEnabled: true];
+                        let _: () =
+                            msg_send![&*finder, setIncrementalSearchingShouldDimContentView: false];
+                        (finder, host)
+                    })
+                    .0
+                    .clone()
+            });
+            let _: () = msg_send![&*finder, performAction: action as isize];
+        });
+    });
+}
+
+/// The page moved on: what the find bar found there is stale.
+unsafe fn find_page_changed(page: &AnyObject) {
+    let key = page as *const AnyObject as usize;
+    if let Some(finder) = FINDERS.with_borrow(|finders| finders.get(&key).map(|f| f.0.clone())) {
+        let _: () = unsafe { msg_send![&*finder, noteClientStringWillChange] };
+    }
+}
+
 /// Raise the view above its siblings (later-created tab webviews would
 /// otherwise sit on top of it).
 pub fn bring_to_front(webview: &Webview) {
@@ -492,12 +665,15 @@ define_class!(
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe(
             &self,
-            _key_path: Option<&NSString>,
+            key_path: Option<&NSString>,
             object: Option<&AnyObject>,
             _change: Option<&AnyObject>,
             _context: *mut c_void,
         ) {
             let Some(webview) = object else { return };
+            if key_path.is_some_and(|k| k.to_string() == "URL") {
+                unsafe { find_page_changed(webview) };
+            }
             let state = unsafe { read_state(webview) };
             let ivars = self.ivars();
             browser::on_native_change(&ivars.app, ivars.tab, state);
@@ -1856,6 +2032,7 @@ pub fn page_closing(webview: &Webview) {
 fn forget_dialogs(view: usize) {
     PAGE_DIALOGS.with_borrow_mut(|pages| pages.remove(&view));
     OTHER_APP_QUIET.with_borrow_mut(|quiet| quiet.remove(&view));
+    FINDERS.with_borrow_mut(|finders| finders.remove(&view));
 }
 
 /// The host of the page in `view` ("" for a blank or local one).
@@ -2174,27 +2351,39 @@ pub async fn page_icon_links(webview: &Webview) -> Option<String> {
         .ok()?
 }
 
-// --- Key repeat ----------------------------------------------------------------
+// --- Typing -------------------------------------------------------------------
 //
-// macOS shows the accent picker when a letter is held, rather than repeating
-// it. That's wrong in a terminal (holding `j` in vim, `-` for a rule) and few
-// expect it in a browser either. Registered defaults are the lowest-priority
-// domain, so someone who set `ApplePressAndHoldEnabled` themselves (globally
-// or for Ternt) still gets their choice. Must run before any text input.
+// macOS's typing helpers are wrong in a terminal: the accent picker when a
+// letter is held (instead of repeating it: `j` in vim, `-` for a rule), a
+// capital after a period, and ". " for two spaces. A terminal can't say no:
+// WebKit on the Mac ignores xterm's `autocapitalize="off"`.
+//
+// Key repeat is a registered default, the lowest-priority domain, so anyone
+// who set `ApplePressAndHoldEnabled` themselves keeps their choice. The other
+// two are set in Ternt's own domain: System Settings writes them to the
+// global domain (Keyboard → Text Input), which a registered default loses
+// to. Runs before any text input.
 
-/// Make held keys repeat instead of showing the accent picker.
-pub fn prefer_key_repeat() {
+/// Make held keys repeat, and stop capitals and periods being typed for you.
+pub fn plain_typing() {
     unsafe {
         let defaults: *mut AnyObject =
             msg_send![objc2::class!(NSUserDefaults), standardUserDefaults];
-        let key = NSString::from_str("ApplePressAndHoldEnabled");
         let no: *mut AnyObject = msg_send![objc2::class!(NSNumber), numberWithBool: false];
+        let key = NSString::from_str("ApplePressAndHoldEnabled");
         let dict: *mut AnyObject = msg_send![
             objc2::class!(NSDictionary),
             dictionaryWithObject: no,
             forKey: &*key
         ];
         let _: () = msg_send![defaults, registerDefaults: dict];
+        for key in [
+            "NSAutomaticCapitalizationEnabled",
+            "NSAutomaticPeriodSubstitutionEnabled",
+        ] {
+            let key = NSString::from_str(key);
+            let _: () = msg_send![defaults, setBool: false, forKey: &*key];
+        }
     }
 }
 

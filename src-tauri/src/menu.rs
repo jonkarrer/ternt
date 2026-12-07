@@ -120,6 +120,23 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::paste(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "find", "Find…", true, Some("CmdOrCtrl+F"))?,
+            &MenuItem::with_id(app, "find-next", "Find Next", true, Some("CmdOrCtrl+G"))?,
+            &MenuItem::with_id(
+                app,
+                "find-previous",
+                "Find Previous",
+                true,
+                Some("CmdOrCtrl+Shift+G"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "find-selection",
+                "Use Selection for Find",
+                true,
+                Some("CmdOrCtrl+E"),
+            )?,
         ],
     )?;
 
@@ -146,6 +163,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &MenuItem::with_id(app, "explore", "Explore Tabs", true, Some("Ctrl+F"))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "reload", "Reload Page", true, Some("CmdOrCtrl+R"))?,
+            &MenuItem::with_id(
+                app,
+                "hard-reload",
+                "Reload Page Without Cache",
+                true,
+                Some("CmdOrCtrl+Shift+R"),
+            )?,
             &MenuItem::with_id(app, "back", "Back", true, Some("CmdOrCtrl+["))?,
             &MenuItem::with_id(app, "forward", "Forward", true, Some("CmdOrCtrl+]"))?,
             &MenuItem::with_id(
@@ -302,6 +326,15 @@ pub fn run_action(app: &AppHandle, id: String) {
             #[cfg(target_os = "macos")]
             "hide-app" => app.hide(),
             "reload" => browser::reload_active(&app),
+            "hard-reload" => browser::hard_reload_active(&app),
+            #[cfg(target_os = "macos")]
+            "find" => browser::find_active(&app, crate::native::Find::Show),
+            #[cfg(target_os = "macos")]
+            "find-next" => browser::find_active(&app, crate::native::Find::Next),
+            #[cfg(target_os = "macos")]
+            "find-previous" => browser::find_active(&app, crate::native::Find::Previous),
+            #[cfg(target_os = "macos")]
+            "find-selection" => browser::find_active(&app, crate::native::Find::UseSelection),
             "devtools" => {
                 browser::toggle_devtools(&app);
                 Ok(())

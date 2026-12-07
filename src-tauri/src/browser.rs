@@ -1670,6 +1670,26 @@ pub fn reload_active(app: &AppHandle) -> tauri::Result<()> {
     }
 }
 
+/// Reload the active page skipping the cache (⇧⌘R).
+pub fn hard_reload_active(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(webview) = active_webview(app) {
+        #[cfg(target_os = "macos")]
+        crate::native::reload_from_origin(&webview);
+        #[cfg(not(target_os = "macos"))]
+        webview.reload()?;
+    }
+    Ok(())
+}
+
+/// Find in the active page (⌘F, ⌘G, ⇧⌘G, ⌘E). A terminal has no find yet.
+#[cfg(target_os = "macos")]
+pub fn find_active(app: &AppHandle, action: crate::native::Find) -> tauri::Result<()> {
+    if let Some(webview) = active_webview(app) {
+        crate::native::find(&webview, action);
+    }
+    Ok(())
+}
+
 /// Show or hide the Web Inspector for the active page (⌥⌘I). It opens in
 /// its own window: docked, WebKit spreads it across the whole window, over
 /// the sidebar.

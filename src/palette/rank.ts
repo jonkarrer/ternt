@@ -79,6 +79,8 @@ export const COMMANDS: Command[] = [
   { id: "help", label: "Shortcuts and How-Tos", shortcut: "⌃H", keywords: "help keyboard keys tips guide", suggest: true },
   { id: "toggle-sidebar", label: "Toggle Sidebar", shortcut: "⌘S", keywords: "hide show" },
   { id: "reload", label: "Reload Page", shortcut: "⌘R", keywords: "refresh", web: true },
+  { id: "find", label: "Find in Page", shortcut: "⌘F", keywords: "search text", web: true },
+  { id: "hard-reload", label: "Reload Page Without Cache", shortcut: "⇧⌘R", keywords: "refresh hard force cache", web: true },
   { id: "back", label: "Go Back", shortcut: "⌘[", web: true },
   { id: "forward", label: "Go Forward", shortcut: "⌘]", web: true },
   { id: "close-tab", label: "Close Tab", shortcut: "⌘W", tab: true },

@@ -23,6 +23,8 @@ export const SHORTCUTS: ShortcutGroup[] = [
   group("Pages", [
     ["⌘[  ⌘]", "Back / forward"],
     ["⌘R", "Reload"],
+    ["⇧⌘R", "Reload without the cache (hard refresh)"],
+    ["⌘F", "Find in page (⌘G / ⇧⌘G: next / previous match, ⌘E: find the selection)"],
     ["⌥⌘I", "Developer Tools (also right-click → Inspect Element)"],
     ["⌥⌘\\", "Split view: a new terminal beside the page"],
   ]),

@@ -56,7 +56,7 @@ pub fn run() {
     #[cfg(all(debug_assertions, target_os = "macos"))]
     debug::load_env_from_args();
     #[cfg(target_os = "macos")]
-    native::prefer_key_repeat();
+    native::plain_typing();
     let builder = tauri::Builder::default();
     // Test runs launch the app over and over; don't pull it in front of
     // whatever the user is working in each time.
