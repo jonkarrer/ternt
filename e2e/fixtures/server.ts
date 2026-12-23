@@ -16,6 +16,9 @@ Bun.serve({
       return new Response("plain notes", {
         headers: { "content-type": "text/plain", "content-disposition": 'attachment; filename="notes.txt"' },
       });
+    // An error sent as a type WebKit can't show (some servers' 404s).
+    if (pathname === "/binary-404")
+      return new Response("not found", { status: 404, headers: { "content-type": "application/octet-stream" } });
     // A form's POST, echoed: its title says what came.
     if (pathname === "/echo")
       return new Response(`<title>echo: ${req.method} ${req.method === "POST" ? await req.text() : ""}</title>`, {

@@ -1100,7 +1100,10 @@ pub fn detach_inspector(webview: &tauri::Webview, then: impl FnOnce() + Send + '
 // downloads of the same URL apart. And a response the server marks
 // `Content-Disposition: attachment` downloads, as in Safari: wry downloaded
 // only types WebKit can't show, so an attached PDF or text file opened in
-// the tab instead.
+// the tab instead. An error of a type WebKit can't show (a server's 404 sent
+// as `application/octet-stream`) is an error page, not a file. And the page
+// menu's Download Image and Download Linked File work: WebKit hands those
+// downloads to a private delegate method, which wry doesn't have.
 
 type DecideDestination = unsafe extern "C-unwind" fn(
     &AnyObject,
@@ -1126,6 +1129,9 @@ type ResponsePolicy = unsafe extern "C-unwind" fn(
     &block2::Block<dyn Fn(isize)>,
 );
 
+type MenuDownload =
+    unsafe extern "C-unwind" fn(&AnyObject, objc2::runtime::Sel, &AnyObject, &AnyObject);
+
 type SetDelegate = unsafe extern "C-unwind" fn(&AnyObject, objc2::runtime::Sel, *mut AnyObject);
 
 static SET_DELEGATE: std::sync::OnceLock<SetDelegate> = std::sync::OnceLock::new();
@@ -1134,6 +1140,8 @@ static DOWNLOAD_DONE: std::sync::OnceLock<DownloadDone> = std::sync::OnceLock::n
 static DOWNLOAD_FAILED: std::sync::OnceLock<DownloadFailed> = std::sync::OnceLock::new();
 static RESPONSE_POLICY: std::sync::OnceLock<ResponsePolicy> = std::sync::OnceLock::new();
 
+/// `WKNavigationResponsePolicyCancel`.
+const RESPONSE_CANCEL: isize = 0;
 /// `WKNavigationResponsePolicyDownload`.
 const RESPONSE_DOWNLOAD: isize = 2;
 
@@ -1206,6 +1214,14 @@ pub fn guard_downloads(view: &AnyObject) {
                 std::mem::transmute::<objc2::runtime::Imp, ResponsePolicy>(old),
             );
         }
+        if let Some(delegate) = delegate.as_ref() {
+            objc2::ffi::class_addMethod(
+                delegate.class() as *const _ as *mut objc2::runtime::AnyClass,
+                objc2::sel!(_webView:contextMenuDidCreateDownload:),
+                std::mem::transmute::<MenuDownload, objc2::runtime::Imp>(menu_download),
+                c"v@:@@".as_ptr(),
+            );
+        }
         // wry's download delegate class has a generated name: hook it when
         // wry first hands a download its delegate.
         let Some(class) = objc2::runtime::AnyClass::get(c"WKDownload") else {
@@ -1218,6 +1234,28 @@ pub fn guard_downloads(view: &AnyObject) {
         ) {
             let _ = SET_DELEGATE.set(std::mem::transmute::<objc2::runtime::Imp, SetDelegate>(old));
         }
+    });
+}
+
+/// The page menu started a download (Download Image, Download Linked File…):
+/// give it wry's download delegate, as wry does for a page's own downloads.
+/// Without a delegate WebKit drops it.
+unsafe extern "C-unwind" fn menu_download(
+    this: &AnyObject,
+    _cmd: objc2::runtime::Sel,
+    web_view: &AnyObject,
+    download: &AnyObject,
+) {
+    caught(|| unsafe {
+        // wry keeps its download delegate to itself, but sets it here. It
+        // ignores the response, which this download doesn't have: any object
+        // does (it can't be nil).
+        let _: () = msg_send![
+            this,
+            webView: web_view,
+            navigationResponse: download,
+            didBecomeDownload: download
+        ];
     });
 }
 
@@ -1355,11 +1393,75 @@ unsafe extern "C-unwind" fn response_policy(
         handler.call((RESPONSE_DOWNLOAD,));
         return;
     }
+    if let Some(status) = unshowable_error(response) {
+        handler.call((RESPONSE_CANCEL,));
+        caught(|| unsafe { show_http_error(web_view, response, status) });
+        return;
+    }
     caught(|| unsafe {
         if let Some(original) = RESPONSE_POLICY.get() {
             original(this, cmd, web_view, response, handler);
         }
     });
+}
+
+/// The status of an HTTP error whose body WebKit can't show.
+fn unshowable_error(response: &AnyObject) -> Option<isize> {
+    caught_or(None, || unsafe {
+        let can_show: bool = msg_send![response, canShowMIMEType];
+        let response: *mut AnyObject = msg_send![response, response];
+        let response = response.as_ref()?;
+        let is_http: bool = msg_send![response, isKindOfClass: objc2::class!(NSHTTPURLResponse)];
+        if can_show || !is_http {
+            return None;
+        }
+        let status: isize = msg_send![response, statusCode];
+        (status >= 400).then_some(status)
+    })
+}
+
+/// Show an HTTP error in place of the page (not of a frame in it), at the
+/// address that gave it, so Reload tries again.
+unsafe fn show_http_error(web_view: &AnyObject, response: &AnyObject, status: isize) {
+    unsafe {
+        let main_frame: bool = msg_send![response, isForMainFrame];
+        let response: *mut AnyObject = msg_send![response, response];
+        let Some(response) = response.as_ref() else {
+            return;
+        };
+        let url: *mut NSURL = msg_send![response, URL];
+        let Some(url) = url.as_ref().filter(|_| main_frame) else {
+            return;
+        };
+        let host = url.host().map(|h| h.to_string()).unwrap_or_default();
+        let request: *mut AnyObject = msg_send![objc2::class!(NSURLRequest), requestWithURL: url];
+        let html = NSString::from_str(&http_error_page(&host, status));
+        let _: *mut AnyObject = msg_send![
+            web_view,
+            loadSimulatedRequest: request,
+            responseHTMLString: &*html
+        ];
+    }
+}
+
+fn http_error_page(host: &str, status: isize) -> String {
+    let host = host
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let what = match status {
+        404 | 410 => "This page can’t be found",
+        401 | 403 => "You don’t have access to this page",
+        500.. => "The site isn’t working",
+        _ => "This page didn’t load",
+    };
+    format!(
+        "<!doctype html><meta charset=utf-8><title>{what}</title>\
+         <style>:root{{color-scheme:light dark}}\
+         body{{font:15px/1.5 system-ui;max-width:32em;margin:20vh auto;padding:0 24px}}\
+         h1{{font-size:22px;font-weight:600}}p{{opacity:.7}}</style>\
+         <h1>{what}</h1><p>{host} answered with HTTP error {status}.</p>"
+    )
 }
 
 /// Whether a `Content-Disposition` header says to save the file.
@@ -1440,6 +1542,9 @@ fn prepare_page_view(webview: tauri::webview::PlatformWebview, label: String) {
         }
         guard_downloads(view);
         guard_link_clicks(view);
+        // The same for the navigation delegate's added method.
+        let delegate: *mut AnyObject = msg_send![view, navigationDelegate];
+        let _: () = msg_send![view, setNavigationDelegate: delegate];
     }
 }
 

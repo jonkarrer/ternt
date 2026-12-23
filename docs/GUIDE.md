@@ -128,7 +128,8 @@ than overwriting, and the Dock's Downloads stack bounces when one finishes. A bo
 the sidebar shows each one's progress (Cancel stops it); click a finished file to open it, or the
 magnifier to show it in Finder. The button at the bottom left shows or hides the box, with a ring
 of progress while something downloads. A link opened in a new tab that turns out to be a file
-leaves no empty tab behind. Links for other apps
+leaves no empty tab behind. Right-click an image or a link to download it. An error from a site
+(a 404, say) shows as a page, never as a downloaded file. Links for other apps
 (`mailto:`, `tel:`, Zoom, Slack…) open in those apps once you allow it: the page asks in a sheet,
 with a box to always allow that site that kind of link (*Settings → General* lists those, to
 remove). A background tab can't ask.

@@ -209,6 +209,10 @@ pub fn run() {
             #[cfg(all(debug_assertions, target_os = "macos"))]
             debug::debug_opened,
             #[cfg(all(debug_assertions, target_os = "macos"))]
+            debug::debug_menu,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            debug::debug_menu_chosen,
+            #[cfg(all(debug_assertions, target_os = "macos"))]
             debug::debug_log,
             #[cfg(all(debug_assertions, target_os = "macos"))]
             debug::debug_eval,

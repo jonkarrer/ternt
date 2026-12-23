@@ -455,6 +455,113 @@ pub async fn debug_click(
     rx.recv().map_err(|e| e.to_string())
 }
 
+/// The menu item `debug_menu` is to choose, and whether a menu had it.
+static MENU_CHOICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static MENU_CHOSEN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// `willOpenMenu:withEvent:` on page views: choose `MENU_CHOICE` and close
+/// the menu before it shows (an open menu holds up the main thread).
+unsafe extern "C-unwind" fn choose_from_menu(
+    _this: &objc2::runtime::AnyObject,
+    _cmd: objc2::runtime::Sel,
+    menu: &objc2::runtime::AnyObject,
+    _event: *mut objc2::runtime::AnyObject,
+) {
+    use objc2::runtime::AnyObject;
+    let Some(choice) = MENU_CHOICE.lock().unwrap().take() else {
+        return;
+    };
+    unsafe {
+        let count: isize = objc2::msg_send![menu, numberOfItems];
+        let mut found = false;
+        for i in 0..count {
+            let item: *mut AnyObject = objc2::msg_send![menu, itemAtIndex: i];
+            let id: *mut objc2_foundation::NSString = objc2::msg_send![&*item, identifier];
+            if id.as_ref().is_some_and(|id| id.to_string() == choice) {
+                let _: () = objc2::msg_send![menu, performActionForItemAtIndex: i];
+                found = true;
+                break;
+            }
+        }
+        *MENU_CHOSEN.lock().unwrap() = Some(found);
+        let _: () = objc2::msg_send![menu, removeAllItems];
+        let _: () = objc2::msg_send![menu, cancelTrackingWithoutAnimation];
+    }
+}
+
+/// Right-click at (x, y) in a page view and choose the menu item with
+/// WebKit's identifier `item`. `debug_menu_chosen` says whether it was there.
+#[tauri::command]
+pub async fn debug_menu(
+    app: AppHandle,
+    label: String,
+    x: f64,
+    y: f64,
+    item: String,
+) -> Result<(), String> {
+    *MENU_CHOSEN.lock().unwrap() = None;
+    *MENU_CHOICE.lock().unwrap() = Some(item);
+    let webview = app
+        .get_webview(&label)
+        .ok_or_else(|| format!("no webview {label}"))?;
+    webview
+        .with_webview(move |p| unsafe {
+            use objc2::runtime::AnyObject;
+            use objc2_foundation::NSPoint;
+            let view = &*(p.inner() as *const AnyObject);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                type WillOpen = unsafe extern "C-unwind" fn(
+                    &AnyObject,
+                    objc2::runtime::Sel,
+                    &AnyObject,
+                    *mut AnyObject,
+                );
+                objc2::ffi::class_replaceMethod(
+                    view.class() as *const _ as *mut objc2::runtime::AnyClass,
+                    objc2::sel!(willOpenMenu:withEvent:),
+                    std::mem::transmute::<WillOpen, objc2::runtime::Imp>(choose_from_menu),
+                    c"v@:@@".as_ptr(),
+                );
+            });
+            let window: *mut AnyObject = objc2::msg_send![view, window];
+            let flipped: bool = objc2::msg_send![view, isFlipped];
+            let bounds: objc2_foundation::NSRect = objc2::msg_send![view, bounds];
+            let local = NSPoint::new(x, if flipped { y } else { bounds.size.height - y });
+            let at: NSPoint =
+                objc2::msg_send![view, convertPoint: local, toView: std::ptr::null::<AnyObject>()];
+            let number: isize = objc2::msg_send![&*window, windowNumber];
+            let info: *mut AnyObject = objc2::msg_send![objc2::class!(NSProcessInfo), processInfo];
+            let now: f64 = objc2::msg_send![&*info, systemUptime];
+            // NSEventTypeRightMouseDown, RightMouseUp
+            for (i, kind) in [3usize, 4].into_iter().enumerate() {
+                let event: *mut AnyObject = objc2::msg_send![
+                    objc2::class!(NSEvent),
+                    mouseEventWithType: kind,
+                    location: at,
+                    modifierFlags: 0usize,
+                    timestamp: now + i as f64 * 0.01,
+                    windowNumber: number,
+                    context: std::ptr::null::<AnyObject>(),
+                    eventNumber: 0isize,
+                    clickCount: 1isize,
+                    pressure: 1f32
+                ];
+                if kind == 3 {
+                    let _: () = objc2::msg_send![view, rightMouseDown: event];
+                } else {
+                    let _: () = objc2::msg_send![view, rightMouseUp: event];
+                }
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn debug_menu_chosen() -> Option<bool> {
+    *MENU_CHOSEN.lock().unwrap()
+}
+
 /// Whether `label`'s view would take a mouse move at window point
 /// (`x`, `y`) from the top left (see `native::guard_mouse_moves`): through
 /// the first responder path and through each of its tracking areas, all of

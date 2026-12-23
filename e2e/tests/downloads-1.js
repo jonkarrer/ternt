@@ -21,6 +21,27 @@ await t.assert(tab().url.endsWith("/links.html"), "not shown in the tab");
 await t.until(() => box()?.textContent.includes("notes.txt"), "the Downloads box opens with it");
 await t.assert(document.querySelector(".downloads-button"), "and the Downloads button shows");
 
+// The page menu's Download Image and Download Linked File
+await eval_(page, `(() => { const i = document.createElement("img"); i.src = "/app-icon.svg"; i.style.cssText = "position:fixed;right:0;top:0;width:100px;height:100px"; i.onload = () => { const a = document.getElementById("next").getBoundingClientRect(); document.title = "menu " + [innerWidth - 50, 50, a.x + 5, a.y + a.height / 2].join(); }; document.body.append(i); })()`);
+await t.until(() => tab()?.title.startsWith("menu "), "an image on the page");
+const [imageX, imageY, linkX, linkY] = tab().title.slice(5).split(",").map(Number);
+await t.invoke("debug_menu", { label: `tab-${page}`, x: imageX, y: imageY, item: "WKMenuItemIdentifierDownloadImage" });
+await t.until(async () => (await t.invoke("debug_menu_chosen")) === true, "right-clicking it offers Download Image");
+await t.until(async () => (await saved()).some(([p, ok, text]) => p.endsWith("app-icon.svg") && ok && text.includes("<svg")), "which saves the image");
+await t.invoke("debug_menu", { label: `tab-${page}`, x: linkX, y: linkY, item: "WKMenuItemIdentifierDownloadLinkedFile" });
+await t.until(async () => (await saved()).some(([p, ok]) => /page2[^/]*\.html$/.test(p) && ok), "and Download Linked File saves a link");
+
+// An error WebKit can't show is an error page, not a file
+const files = (await list()).length;
+const broken = await t.invoke("new_tab", { url: `${F}/binary-404` });
+await t.until(() => tab()?.id === broken && tab().title === "This page can’t be found" && !tab().loading, "a 404 sent as a binary file shows an error page");
+await t.assert(tab().url.endsWith("/binary-404"), "at its own address");
+await t.sleep(500);
+await t.assert((await list()).length === files, "and downloads nothing");
+await t.shot("downloads-error-page");
+await t.invoke("close_tab", { id: broken });
+await t.until(() => S().active === page, "back to the page");
+
 // Progress while it downloads (1 MB over ~3 s)
 await eval_(page, `location.href = "${SLOW}?name=big.bin"`);
 await t.until(async () => (await list()).some((d) => d.name === "big.bin" && d.state === "active" && d.received > 0 && d.received < d.total && d.total === 1_000_000), "a slow download shows its progress", 8000);
