@@ -1,7 +1,7 @@
 //! App preferences (Settings), saved as `prefs.json` next to the session.
 //! Small and read rarely: loaded at startup, written on each change.
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -96,6 +96,19 @@ pub const TERMINAL_FONT_SIZE: f64 = 13.0;
 const MIN_TERMINAL_FONT_SIZE: f64 = 8.0;
 const MAX_TERMINAL_FONT_SIZE: f64 = 36.0;
 
+/// The page zooms ⌘+ and ⌘− step through, as in Chrome.
+const PAGE_ZOOMS: [f64; 14] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+];
+
+/// ⌘+, ⌘− and ⌘0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zoom {
+    In,
+    Out,
+    Reset,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Prefs {
@@ -113,9 +126,35 @@ pub struct Prefs {
     pub media_access: Vec<MediaSite>,
     /// Sites allowed to open another app's links without asking.
     pub app_links: Vec<AppLink>,
+    /// Page zoom by site (`github.com`: 1.25), for those not at 100%.
+    pub page_zoom: BTreeMap<String, f64>,
 }
 
 impl Prefs {
+    pub fn zoom_of(&self, host: &str) -> f64 {
+        let zoom = self.page_zoom.get(host).copied().unwrap_or(1.0);
+        if zoom.is_finite() {
+            zoom.clamp(PAGE_ZOOMS[0], PAGE_ZOOMS[PAGE_ZOOMS.len() - 1])
+        } else {
+            1.0
+        }
+    }
+
+    fn zoom_page(&mut self, host: &str, zoom: Zoom) {
+        let now = self.zoom_of(host);
+        let next = match zoom {
+            Zoom::In => PAGE_ZOOMS.iter().copied().find(|z| *z > now + 0.001),
+            Zoom::Out => PAGE_ZOOMS.iter().rev().copied().find(|z| *z < now - 0.001),
+            Zoom::Reset => Some(1.0),
+        }
+        .unwrap_or(now);
+        if next == 1.0 {
+            self.page_zoom.remove(host);
+        } else {
+            self.page_zoom.insert(host.to_string(), next);
+        }
+    }
+
     fn media_allowed(&self, origin: &str, what: Media) -> bool {
         self.media_access.iter().any(|s| {
             s.origin == origin
@@ -162,6 +201,7 @@ impl Default for Prefs {
             link_rules: Vec::new(),
             media_access: Vec::new(),
             app_links: Vec::new(),
+            page_zoom: BTreeMap::new(),
         }
     }
 }
@@ -228,6 +268,35 @@ fn store(app: &AppHandle, prefs: Prefs) {
     let _ = app.emit("prefs:changed", prefs);
 }
 
+/// Change the preferences in one go: keys pressed quickly each count.
+fn update(app: &AppHandle, change: impl FnOnce(&mut Prefs)) {
+    let prefs = {
+        let store = app.state::<Store>();
+        let mut prefs = store.0.lock().unwrap();
+        change(&mut prefs);
+        save(app, &prefs);
+        prefs.clone()
+    };
+    let _ = app.emit("prefs:changed", prefs);
+}
+
+/// Zoom `host`'s pages, from now on.
+pub fn zoom_page(app: &AppHandle, host: &str, zoom: Zoom) {
+    update(app, |prefs| prefs.zoom_page(host, zoom));
+}
+
+/// Make every terminal's text bigger, smaller or normal.
+pub fn zoom_terminals(app: &AppHandle, zoom: Zoom) {
+    update(app, |prefs| {
+        let size = match zoom {
+            Zoom::In => prefs.terminal_font_size + 1.0,
+            Zoom::Out => prefs.terminal_font_size - 1.0,
+            Zoom::Reset => TERMINAL_FONT_SIZE,
+        };
+        prefs.terminal_font_size = size.clamp(MIN_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE);
+    });
+}
+
 /// Whether `origin` may capture `what` without asking.
 pub fn media_allowed(app: &AppHandle, origin: &str, what: Media) -> bool {
     app.state::<Store>()
@@ -279,6 +348,28 @@ mod tests {
         assert_eq!(prefs.external_links, LinkTarget::Tab);
         assert_eq!(prefs.account, Account::default());
         assert_eq!(prefs.terminal_font_size, TERMINAL_FONT_SIZE);
+    }
+
+    #[test]
+    fn a_site_zooms_in_steps_and_forgets_100_percent() {
+        let mut prefs = Prefs::default();
+        prefs.zoom_page("a.example", Zoom::In);
+        prefs.zoom_page("a.example", Zoom::In);
+        assert_eq!(prefs.zoom_of("a.example"), 1.25);
+        assert_eq!(prefs.zoom_of("b.example"), 1.0);
+        prefs.zoom_page("a.example", Zoom::Out);
+        prefs.zoom_page("a.example", Zoom::Out);
+        assert!(prefs.page_zoom.is_empty());
+        for _ in 0..30 {
+            prefs.zoom_page("a.example", Zoom::In);
+        }
+        assert_eq!(prefs.zoom_of("a.example"), 4.0);
+        for _ in 0..30 {
+            prefs.zoom_page("a.example", Zoom::Out);
+        }
+        assert_eq!(prefs.zoom_of("a.example"), 0.5);
+        prefs.zoom_page("a.example", Zoom::Reset);
+        assert!(prefs.page_zoom.is_empty());
     }
 
     #[test]

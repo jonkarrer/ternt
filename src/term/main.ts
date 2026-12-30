@@ -98,30 +98,21 @@ let pendingFocus: Session | null = null;
 
 const theme = () => (dark.matches ? DARK : LIGHT);
 
-/** Text size for every terminal, in px; ⌘+ / ⌘− / ⌘0 change it (saved in
-    prefs, which clamp it). */
+/** Text size for every terminal, in px; ⌘+ / ⌘− / ⌘0 change it (menu
+    shortcuts: `browser::zoom_active` saves it in prefs, heard here). */
 const FONT_SIZE = 13;
 const MIN_FONT_SIZE = 8;
 const MAX_FONT_SIZE = 36;
 let fontSize = FONT_SIZE;
-browser.getPrefs().then((p) => setFontSize(p.terminalFontSize, false));
+browser.getPrefs().then((p) => setFontSize(p.terminalFontSize));
+browser.onPrefsChanged((p) => setFontSize(p.terminalFontSize));
 
-function setFontSize(size: number, save = true) {
+function setFontSize(size: number) {
   size = Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(size)));
   if (size === fontSize) return;
   fontSize = size;
   for (const s of sessions.values()) s.term.options.fontSize = size;
   layout();
-  if (save) browser.updatePrefs({ terminalFontSize: size });
-}
-
-/** ⌘= (⌘+), ⌘− and ⌘0: the size change they ask for, if any. */
-function zoomKey(event: KeyboardEvent): ((size: number) => number) | null {
-  if (!event.metaKey || event.ctrlKey || event.altKey) return null;
-  if (event.key === "=" || event.key === "+") return (size) => size + 1;
-  if (event.key === "-" || event.key === "_") return (size) => size - 1;
-  if (event.key === "0") return () => FONT_SIZE;
-  return null;
 }
 
 function create(id: number, pane: number): Session {
@@ -153,14 +144,6 @@ function create(id: number, pane: number): Session {
   // prompts): send ESC + CR, as Option+Enter does and as `/terminal-setup`
   // configures in other terminals. Plain Enter is just CR.
   term.attachCustomKeyEventHandler((event) => {
-    const zoom = zoomKey(event);
-    if (zoom) {
-      if (event.type === "keydown") {
-        event.preventDefault();
-        setFontSize(zoom(fontSize));
-      }
-      return false;
-    }
     if (event.key !== "Enter" || !event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return true;
     if (event.type === "keydown") {
       event.preventDefault();

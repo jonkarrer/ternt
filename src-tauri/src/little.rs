@@ -246,6 +246,15 @@ pub fn close_if_focused(app: &AppHandle) -> bool {
     }
 }
 
+/// The page of the Little Ternt window in front, if one is.
+pub fn focused_page(app: &AppHandle) -> Option<Webview> {
+    let (label, _) = app
+        .windows()
+        .into_iter()
+        .find(|(label, w)| label.starts_with(PREFIX) && w.is_focused().unwrap_or(false))?;
+    app.get_webview(&page_label(&label))
+}
+
 /// Move the page into a tab of the active space (it reloads there) and
 /// close the window.
 pub fn open_in_ternt(app: &AppHandle, window: &str) -> tauri::Result<()> {

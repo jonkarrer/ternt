@@ -710,10 +710,14 @@ pub fn debug_screen_time_guarded() -> bool {
     crate::native::screen_time_guarded()
 }
 
-/// Press ⌃ + `key` as the keyboard would: a key-down event posted to the
+/// Press ⌃ (or ⌘, with `command`) + `key` as the keyboard would: a key-down event posted to the
 /// app's queue, so menu shortcuts see it as a key press.
 #[tauri::command]
-pub async fn debug_ctrl_key(app: AppHandle, key: String) -> Result<(), String> {
+pub async fn debug_ctrl_key(
+    app: AppHandle,
+    key: String,
+    command: Option<bool>,
+) -> Result<(), String> {
     let window = app.get_window(MAIN_WINDOW).ok_or("no window")?;
     let ns_window = window.ns_window().map_err(|e| e.to_string())? as usize;
     window
@@ -723,17 +727,23 @@ pub async fn debug_ctrl_key(app: AppHandle, key: String) -> Result<(), String> {
             let ns_window = &*(ns_window as *const AnyObject);
             let number: isize = objc2::msg_send![ns_window, windowNumber];
             let chars = NSString::from_str(&key);
-            // ⌃ (NSEventModifierFlagControl) and the control character itself.
-            let control = NSString::from_str(&((key.as_bytes()[0] & 0x1f) as char).to_string());
+            // ⌃ (NSEventModifierFlagControl) and the control character
+            // itself, or ⌘ (with ⇧ for +) and the key.
+            let (flags, typed) = match command {
+                Some(true) if key == "+" => (1usize << 20 | 1 << 17, key.clone()),
+                Some(true) => (1 << 20, key.clone()),
+                _ => (1 << 18, ((key.as_bytes()[0] & 0x1f) as char).to_string()),
+            };
+            let typed = NSString::from_str(&typed);
             let event: *mut AnyObject = objc2::msg_send![
                 objc2::class!(NSEvent),
                 keyEventWithType: 10usize,
                 location: objc2_foundation::NSPoint::new(0.0, 0.0),
-                modifierFlags: 1usize << 18,
+                modifierFlags: flags,
                 timestamp: 0f64,
                 windowNumber: number,
                 context: std::ptr::null::<AnyObject>(),
-                characters: &*control,
+                characters: &*typed,
                 charactersIgnoringModifiers: &*chars,
                 isARepeat: false,
                 keyCode: 3u16

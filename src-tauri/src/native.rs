@@ -364,6 +364,109 @@ pub fn reload_from_origin(webview: &Webview) {
     });
 }
 
+// --- Page zoom -------------------------------------------------------------------
+
+type DidCommit =
+    unsafe extern "C-unwind" fn(&AnyObject, objc2::runtime::Sel, &AnyObject, *mut AnyObject);
+static DID_COMMIT: std::sync::OnceLock<DidCommit> = std::sync::OnceLock::new();
+
+/// Hook wry's navigation delegate (once) to zoom each page as its site was
+/// left: a view's zoom otherwise stays on from one site to the next.
+unsafe fn guard_page_zoom(view: &AnyObject) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let delegate: *mut AnyObject = msg_send![view, navigationDelegate];
+        if let Some(delegate) = delegate.as_ref()
+            && let Some(old) = swizzle(
+                delegate.class(),
+                objc2::sel!(webView:didCommitNavigation:),
+                std::mem::transmute::<DidCommit, objc2::runtime::Imp>(did_commit),
+            )
+        {
+            let _ = DID_COMMIT.set(std::mem::transmute::<objc2::runtime::Imp, DidCommit>(old));
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn did_commit(
+    this: &AnyObject,
+    cmd: objc2::runtime::Sel,
+    web_view: &AnyObject,
+    navigation: *mut AnyObject,
+) {
+    caught(|| unsafe {
+        if let Some(app) = APP.get() {
+            zoom_as_saved(web_view, &crate::prefs::get(app));
+        }
+    });
+    caught(|| unsafe {
+        if let Some(original) = DID_COMMIT.get() {
+            original(this, cmd, web_view, navigation);
+        }
+    });
+}
+
+/// Give `view` its site's zoom.
+unsafe fn zoom_as_saved(view: &AnyObject, prefs: &crate::prefs::Prefs) {
+    unsafe {
+        let zoom = view_url(view)
+            .and_then(|url| url.host_str().map(|host| prefs.zoom_of(host)))
+            .unwrap_or(1.0);
+        let now: f64 = msg_send![view, pageZoom];
+        if now != zoom {
+            let _: () = msg_send![view, setPageZoom: zoom];
+        }
+    }
+}
+
+/// Give every open page its site's zoom, after a change.
+pub fn apply_page_zoom(app: &AppHandle) {
+    let main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let prefs = crate::prefs::get(&main);
+        let labels: Vec<String> = PAGE_LABELS
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, label)| label.clone())
+            .collect();
+        for view in labels.iter().filter_map(|label| page_view(label)) {
+            caught(|| unsafe { zoom_as_saved(view, &prefs) });
+        }
+    });
+}
+
+/// Show Zoom In as ⌘+, and let ⌘= do it too: menus tell the two apart, and
+/// Tauri has no name for ⌘+ nor hidden items. On the main thread, once the
+/// menu is set.
+pub fn fix_zoom_menu() {
+    caught(|| unsafe {
+        let app: *mut AnyObject = msg_send![objc2::class!(NSApplication), sharedApplication];
+        let bar: *mut AnyObject = msg_send![&*app, mainMenu];
+        let Some(bar) = bar.as_ref() else { return };
+        let title = NSString::from_str(crate::menu::ZOOM_IN);
+        let menus: isize = msg_send![bar, numberOfItems];
+        for i in 0..menus {
+            let item: *mut AnyObject = msg_send![bar, itemAtIndex: i];
+            let menu: *mut AnyObject = msg_send![&*item, submenu];
+            let Some(menu) = menu.as_ref() else { continue };
+            let at: isize = msg_send![menu, indexOfItemWithTitle: &*title];
+            if at < 0 {
+                continue;
+            }
+            // NSEventModifierFlagCommand
+            for (at, key, hidden) in [(at, "+", false), (at + 1, "=", true)] {
+                let item: *mut AnyObject = msg_send![menu, itemAtIndex: at];
+                let key = NSString::from_str(key);
+                let _: () = msg_send![&*item, setKeyEquivalent: &*key];
+                let _: () = msg_send![&*item, setKeyEquivalentModifierMask: 1usize << 20];
+                let _: () = msg_send![&*item, setAllowsKeyEquivalentWhenHidden: hidden];
+                let _: () = msg_send![&*item, setHidden: hidden];
+            }
+        }
+    });
+}
+
 // --- Find in page ---------------------------------------------------------------
 //
 // WKWebView can be searched (it's an `NSTextFinderClient`) but brings no find
@@ -1542,6 +1645,9 @@ fn prepare_page_view(webview: tauri::webview::PlatformWebview, label: String) {
         }
         guard_downloads(view);
         guard_link_clicks(view);
+        guard_page_zoom(view);
+        // Pinch to zoom, as in Safari.
+        let _: () = msg_send![view, setAllowsMagnification: true];
         // The same for the navigation delegate's added method.
         let delegate: *mut AnyObject = msg_send![view, navigationDelegate];
         let _: () = msg_send![view, setNavigationDelegate: delegate];

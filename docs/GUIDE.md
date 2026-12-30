@@ -31,6 +31,7 @@ click needed. *Ternt → Check for Updates…* checks right away and answers on 
 | ⌘[ / ⌘] / ⌘R | Back / forward / reload (in a split terminal, ⌘[ / ⌘] move between panes) |
 | ⇧⌘R | Reload without the cache (hard refresh) |
 | ⌘F / ⌘G / ⇧⌘G | Find in page / next match / previous match (⌘E finds the selected text; Esc closes the bar) |
+| ⌘+ / ⌘− / ⌘0 | Zoom the page in / out / back to actual size (remembered for each site; pinching zooms too, for the moment) |
 | ⌥⌘I | Developer Tools: the Web Inspector for the page, in its own window (right-click → Inspect Element works too) |
 | ⌘D / ⇧⌘D | Split the terminal: a new pane to the right / below |
 | ⌘+ / ⌘− / ⌘0 | Terminal text bigger / smaller / back to normal (every terminal; remembered) |

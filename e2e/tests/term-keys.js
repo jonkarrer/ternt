@@ -25,16 +25,16 @@ const font = async (id = term) => JSON.parse(await t.read("term", `JSON.stringif
 const size = async () => (await t.invoke("get_prefs")).terminalFontSize;
 await t.assert((await size()) === 13, "text starts at 13px");
 const before = await font();
-await press({ key: "=", code: "Equal", metaKey: true });
-await press({ key: "=", code: "Equal", metaKey: true });
+await t.invoke("debug_ctrl_key", { key: "=", command: true });
+await t.invoke("debug_ctrl_key", { key: "=", command: true });
 await t.until(async () => (await size()) === 15, "⌘+ twice: 15px, saved");
 await t.until(async () => (await font())?.size === 15, "the terminal draws at 15px");
 await t.until(async () => (await font()).cols < before.cols, `with fewer columns (${before.cols} → ${(await font()).cols})`);
-await press({ key: "-", code: "Minus", metaKey: true });
+await t.invoke("debug_ctrl_key", { key: "-", command: true });
 await t.until(async () => (await size()) === 14, "⌘− makes it smaller");
 const other = await t.invoke("new_terminal");
 await t.until(async () => (await font(other))?.size === 14, "a new terminal starts at that size");
-await press({ key: "0", code: "Digit0", metaKey: true });
+await t.invoke("debug_ctrl_key", { key: "0", command: true });
 await t.until(async () => (await size()) === 13, "⌘0 goes back to 13px");
 
 // ⌃F, pressed as a key: the terminal gets it, Explore Tabs doesn't start

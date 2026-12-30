@@ -177,6 +177,8 @@ export interface Prefs {
   mediaAccess: MediaSite[];
   /** Sites allowed to open one kind of link in another app without asking. */
   appLinks: AppLink[];
+  /** Page zoom by site, for those not at 100% (⌘+ / ⌘− / ⌘0). */
+  pageZoom: Record<string, number>;
 }
 
 export interface MediaSite {

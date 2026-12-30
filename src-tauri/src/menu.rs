@@ -11,8 +11,12 @@ use crate::{
     model::SPACE_COLORS,
     palette,
     panes::Direction,
+    prefs::Zoom,
     settings, welcome,
 };
+
+/// The title `native::fix_zoom_menu` finds the item by.
+pub const ZOOM_IN: &str = "Zoom In";
 
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let app_menu = Submenu::with_items(
@@ -180,6 +184,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 Some("CmdOrCtrl+Alt+I"),
             )?,
             &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "zoom-reset", "Actual Size", true, Some("CmdOrCtrl+0"))?,
+            &MenuItem::with_id(app, "zoom-in", ZOOM_IN, true, None::<&str>)?,
+            // Twice, for ⌘+ and ⌘= (see `native::fix_zoom_menu`).
+            &MenuItem::with_id(app, "zoom-in", ZOOM_IN, true, None::<&str>)?,
+            &MenuItem::with_id(app, "zoom-out", "Zoom Out", true, Some("CmdOrCtrl+-"))?,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::fullscreen(app, None)?,
         ],
     )?;
@@ -335,6 +345,9 @@ pub fn run_action(app: &AppHandle, id: String) {
             "find-previous" => browser::find_active(&app, crate::native::Find::Previous),
             #[cfg(target_os = "macos")]
             "find-selection" => browser::find_active(&app, crate::native::Find::UseSelection),
+            "zoom-in" => browser::zoom_active(&app, Zoom::In),
+            "zoom-out" => browser::zoom_active(&app, Zoom::Out),
+            "zoom-reset" => browser::zoom_active(&app, Zoom::Reset),
             "devtools" => {
                 browser::toggle_devtools(&app);
                 Ok(())

@@ -79,6 +79,8 @@ pub fn run() {
         .setup(|app| {
             browser::create_main_window(app.handle())?;
             app.set_menu(menu::build(app.handle())?)?;
+            #[cfg(target_os = "macos")]
+            native::fix_zoom_menu();
             history::load(app.handle());
             prefs::load(app.handle());
             downloads::load(app.handle());

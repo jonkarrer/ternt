@@ -1690,6 +1690,33 @@ pub fn find_active(app: &AppHandle, action: crate::native::Find) -> tauri::Resul
     Ok(())
 }
 
+/// ⌘+, ⌘− and ⌘0: zoom the page in front (a Little Ternt window's, a
+/// popup's or the active tab's), and its site from now on; in a terminal,
+/// size every terminal's text.
+pub fn zoom_active(app: &AppHandle, zoom: crate::prefs::Zoom) -> tauri::Result<()> {
+    let popup = || {
+        app.webview_windows()
+            .into_iter()
+            .find(|(label, w)| label.starts_with("popup-") && w.is_focused().unwrap_or(false))
+            .and_then(|(label, _)| app.get_webview(&label))
+    };
+    let page = crate::little::focused_page(app).or_else(popup);
+    if page.is_none() && with(app, |s| s.tab(s.active?)?.panes.as_ref().map(|_| ())).is_some() {
+        crate::prefs::zoom_terminals(app, zoom);
+        return Ok(());
+    }
+    if let Some(webview) = page.or_else(|| active_webview(app))
+        && let Some(host) = webview.url()?.host_str()
+    {
+        crate::prefs::zoom_page(app, host, zoom);
+        #[cfg(target_os = "macos")]
+        crate::native::apply_page_zoom(app);
+        #[cfg(not(target_os = "macos"))]
+        webview.set_zoom(crate::prefs::get(app).zoom_of(host))?;
+    }
+    Ok(())
+}
+
 /// Show or hide the Web Inspector for the active page (⌥⌘I). It opens in
 /// its own window: docked, WebKit spreads it across the whole window, over
 /// the sidebar.
