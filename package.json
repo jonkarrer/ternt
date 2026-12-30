@@ -2,7 +2,7 @@
   "name": "ternt",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
-  "version": "0.26.1",
+  "version": "0.27.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
